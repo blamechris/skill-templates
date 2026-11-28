@@ -32,8 +32,11 @@ and paused cost breaker remain unchanged until a separately approved rollout.
 The Pacific daily candidate records calendar days using `America/Los_Angeles` at
 midnight, including daylight saving transitions. Its `daily-v3-<machine>.json`
 file carries the daily basis separately from each day's rate card. Daily scans
-require transcript timestamps with an explicit UTC offset or `Z` and report the
-number of offsetless responses they omit on stderr.
+require transcript timestamps with an explicit UTC offset or `Z`. Before selecting
+among duplicate copies, daily mode excludes and counts usage records with
+offsetless timestamps. The stderr count is for records, so a response can still
+be counted through an eligible copy. Rescanning unchanged inputs keeps Pacific
+day buckets regardless of the host timezone.
 
 Before running daily mode, check that the history checkout and its upstream
 contain only compatible daily snapshots. Daily mode exits nonzero on legacy,

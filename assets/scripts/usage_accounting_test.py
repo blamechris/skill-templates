@@ -1789,7 +1789,27 @@ class TrendDailyTimezoneTests(SessionFixture):
                 result, stderr = self.daily_json(zone=zone)
                 self.assertEqual({day: row["requests"] for day, row in result.items()},
                                  {"2026-08-31": 1})
-                self.assertIn("2 daily responses omitted because timestamps lack a UTC offset", stderr)
+                self.assertIn("2 daily usage records excluded before deduplication", stderr)
+                self.assertIn("timestamps lack a UTC offset", stderr)
+
+    def test_offsetless_copies_cannot_displace_an_eligible_response(self):
+        aware = rec("2026-09-01T05:00:00Z", "r-mixed", "m-mixed", "claude-opus-5-5",
+                    100, stop="end_turn")
+        for zone in ("America/Los_Angeles", "Pacific/Auckland", "UTC"):
+            for offsetless_tokens in (100, 200):
+                offsetless = rec("2026-09-01T06:00:00", "r-mixed", "m-mixed",
+                                 "claude-opus-5-5", offsetless_tokens, stop="end_turn")
+                for records in ([aware, offsetless], [offsetless, aware]):
+                    with self.subTest(zone=zone, offsetless_tokens=offsetless_tokens,
+                                      offsetless_first=records[0] is offsetless):
+                        self.snapshot.unlink(missing_ok=True)
+                        write_records(self.projects / "demo" / "events.jsonl", records)
+                        result, stderr = self.daily_json(zone=zone)
+                        self.assertEqual(list(result), ["2026-08-31"])
+                        row = result["2026-08-31"]
+                        self.assertEqual((row["requests"], row["output_tokens"]), (1, 100))
+                        self.assertAlmostEqual(row["cost"], 0.002)
+                        self.assertIn("1 daily usage records excluded before deduplication", stderr)
 
     def assert_blocked_before_side_effects(self, path, diagnostic):
         (self.hist / ".git").mkdir(exist_ok=True)
@@ -1851,6 +1871,39 @@ class TrendDailyTimezoneTests(SessionFixture):
                 finally:
                     path.unlink()
                     write_daily_fixture(self.snapshot, {})
+
+    def test_fractional_or_missing_observation_counts_refuse_the_daily_snapshot(self):
+        cases = [
+            (self.snapshot, {"requests": 1.5}, "invalid daily count"),
+            (self.hist / "daily-v3-other.json", {"cost": 0.01}, "missing positive daily response count"),
+            (self.snapshot, {"requests": 0, "unpriced_responses": 0},
+             "missing positive daily response count"),
+        ]
+        for field in ("output_tokens", "cache_read_tokens", "cache_ttl_unknown_tokens",
+                      "sessions", "requests_not_rescanned", "unpriced_responses",
+                      "geo_unknown_responses", "token_observed_responses"):
+            cases.append((self.hist / "daily-v3-other.json", {"requests": 1, field: 0.5},
+                          "invalid daily count"))
+        for path, counts, diagnostic in cases:
+            with self.subTest(name=path.name, counts=counts):
+                write_daily_fixture(path, {"2026-09-01": {"rate_card": RATE_CARD_VERSION, **counts}})
+                try:
+                    self.assert_blocked_before_side_effects(path, diagnostic)
+                finally:
+                    path.unlink()
+
+    def test_accepts_integral_counts_fractional_costs_and_sparse_rate_card_rows(self):
+        write_daily_fixture(self.snapshot, {
+            "2026-08-30": {"rate_card": RATE_CARD_VERSION, "unpriced_responses": 2.0},
+            "2026-08-31": {"rate_card": RATE_CARD_VERSION, "requests": 1.0, "cost": 0.00125},
+            "2026-09-01": {"rate_card": "older-card", "requests_not_rescanned": 3.0},
+        })
+        result, stderr = self.daily_json()
+        self.assertEqual(stderr, "")
+        self.assertEqual(result["2026-08-30"]["unpriced_responses"], 2)
+        self.assertEqual(result["2026-08-31"]["cost"], 0.00125)
+        self.assertEqual(result["2026-09-01"]["requests_not_rescanned"], 3)
+        self.assertFalse(result["2026-09-01"]["transcripts_left"])
 
     def test_rechecks_history_if_sync_introduces_legacy_data(self):
         legacy = self.hist / "daily-v2-other.json"

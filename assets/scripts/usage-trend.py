@@ -4,7 +4,7 @@
 Each machine scans its own ~/.claude/projects/**/*.jsonl (deduped globally by
 message id + request id) and saves Pacific calendar days in its own
 daily-v3-<machine>.json snapshot. Daily timestamps require an explicit UTC
-offset or Z. Skipped offsetless timestamps are counted on stderr.
+offset or Z. Offsetless usage records are counted on stderr before deduplication.
 The printed trend merges snapshots that share this daily basis.
 
 Daily mode stops if any daily snapshot is legacy, incompatible or corrupt.
@@ -118,10 +118,30 @@ def cost_usd(u, model):
     return float(price_usage(u, model)["lower_usd"])
 
 
-def selected_responses():
+def daily_timestamp(record):
+    value = record.get("timestamp")
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def is_usage_record(record):
+    """Match the records Responses.add would put into duplicate selection."""
+    if record.get("type") != "assistant":
+        return False
+    msg = record.get("message") or {}
+    return (isinstance(msg.get("usage"), dict)
+            and msg.get("model") != "<synthetic>" and not record.get("isApiErrorMessage"))
+
+
+def selected_responses(*, daily=False):
     """One global pass over parent, child, streamed and copied assistant records."""
     selected = Responses()
     malformed = 0
+    offsetless = 0
     for path in ROOT.rglob("*.jsonl"):
         parts = path.parts
         if "memory" in parts or "tool-results" in parts:
@@ -139,6 +159,14 @@ def selected_responses():
                 if record_problem(record):
                     malformed += 1      # skipped like invalid JSON, but counted (#467)
                     continue
+                if daily and is_usage_record(record):
+                    # An offsetless copy must not displace a timestamped response.
+                    dt = daily_timestamp(record)
+                    if dt is None:
+                        continue
+                    if dt.utcoffset() is None:
+                        offsetless += 1
+                        continue
                 selected.add(record, str(path), line_no,
                              "child" if "subagents" in parts else "main")
     selected.selected  # finalize one-ID aliases after every pair has been observed
@@ -152,6 +180,9 @@ def selected_responses():
     if malformed:
         print("usage coverage: %d malformed transcript records skipped" % malformed,
               file=sys.stderr)
+    if offsetless:
+        print(f"usage coverage: {offsetless} daily usage records excluded before deduplication "
+              "because timestamps lack a UTC offset", file=sys.stderr)
     return selected
 
 
@@ -167,21 +198,14 @@ def scan():
     days = defaultdict(lambda: defaultdict(float))
     tiers = defaultdict(lambda: defaultdict(float))
     sessions = defaultdict(set)
-    offsetless = 0
     pacific = ZoneInfo(PT_ZONE)
-    for item in selected_responses().rows():
+    for item in selected_responses(daily=True).rows():
         e = item["record"]
-        msg = e.get("message") or {}
-        u, model, ts = msg["usage"], msg.get("model"), e.get("timestamp")
-        if not isinstance(ts, str) or not ts:     # undated, like an unparseable one (#469)
-            continue
+        msg = e["message"]
+        u, model = msg["usage"], msg.get("model")
         try:
-            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-            if dt.utcoffset() is None:
-                offsetless += 1
-                continue
-            day = dt.astimezone(pacific).date().isoformat()
-        except (ValueError, OverflowError):
+            day = daily_timestamp(e).astimezone(pacific).date().isoformat()
+        except OverflowError:
             continue
         d = days[day]
         try:
@@ -206,9 +230,6 @@ def scan():
         d["requests"] += 1
         d["cache_read_cost"] += priced["tokens"]["cache_read_input_tokens"] * float(RATES[model][4]) / 1e6
         tiers[day][tier(model)] += c
-    if offsetless:
-        print(f"usage coverage: {offsetless} daily responses omitted because timestamps lack a UTC offset",
-              file=sys.stderr)
     result = {}
     for day, d in days.items():
         rec = {k: round(v, 4) for k, v in d.items()}
@@ -433,6 +454,10 @@ def valid_daily_number(value):
     return type(value) in (int, float) and value >= 0 and math.isfinite(value)
 
 
+def valid_daily_count(value):
+    return valid_daily_number(value) and value % 1 == 0
+
+
 def unique_daily_fields(pairs):
     fields = {}
     for key, value in pairs:
@@ -457,7 +482,9 @@ def read_daily_snapshot(path):
     try:
         if not isinstance(records, dict):
             raise ValueError("expected a records object")
-        numeric_fields = (_day_bucket().keys() - {"machines", "tier_cost"}) | {"requests_not_rescanned"}
+        money_fields = {"cost", "cost_upper", "cache_read_cost"}
+        count_fields = _day_bucket().keys() - money_fields - {"machines", "tier_cost"}
+        count_fields.add("requests_not_rescanned")
         for day, record in records.items():
             if date.fromisoformat(day).isoformat() != day or not isinstance(record, dict):
                 raise ValueError(f"invalid record for {day!r}")
@@ -465,10 +492,14 @@ def read_daily_snapshot(path):
             if not isinstance(card, str) or not card:
                 raise ValueError(f"missing or invalid rate card for {day!r}")
             tiers = record.get("tier_cost", {})
+            if not all(valid_daily_count(record[key]) for key in count_fields & record.keys()):
+                raise ValueError(f"invalid daily count for {day!r}")
             if (not isinstance(tiers, dict)
                     or not all(valid_daily_number(amount) for amount in tiers.values())
-                    or not all(valid_daily_number(record[key]) for key in numeric_fields & record.keys())):
-                raise ValueError(f"invalid daily counters or costs for {day!r}")
+                    or not all(valid_daily_number(record[key]) for key in money_fields & record.keys())):
+                raise ValueError(f"invalid daily cost for {day!r}")
+            if not responses_on_record(record):
+                raise ValueError(f"missing positive daily response count for {day!r}")
     except (ValueError, OverflowError) as exc:
         raise SystemExit(f"usage-trend: corrupt daily snapshot {path.name!r}: {exc}") from exc
     return records
