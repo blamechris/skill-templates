@@ -15,6 +15,7 @@ import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from decimal import Decimal
+from itertools import permutations
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -1789,7 +1790,7 @@ class TrendDailyTimezoneTests(SessionFixture):
                 result, stderr = self.daily_json(zone=zone)
                 self.assertEqual({day: row["requests"] for day, row in result.items()},
                                  {"2026-08-31": 1})
-                self.assertIn("2 daily usage records excluded before deduplication", stderr)
+                self.assertIn("2 daily usage records excluded from totals", stderr)
                 self.assertIn("timestamps lack a UTC offset", stderr)
 
     def test_offsetless_copies_cannot_displace_an_eligible_response(self):
@@ -1809,7 +1810,62 @@ class TrendDailyTimezoneTests(SessionFixture):
                         row = result["2026-08-31"]
                         self.assertEqual((row["requests"], row["output_tokens"]), (1, 100))
                         self.assertAlmostEqual(row["cost"], 0.002)
-                        self.assertIn("1 daily usage records excluded before deduplication", stderr)
+                        self.assertIn("1 daily usage records excluded from totals", stderr)
+
+    def test_undated_full_pair_links_aware_one_id_copies_without_contributing_usage(self):
+        # The full pair is the only link between the request-only and message-only records.
+        partial = rec("2026-09-01T05:00:00Z", "r-link", None, "claude-opus-5-5", 100)
+        complete = rec("2026-09-01T05:00:00Z", None, "m-link", "claude-opus-5-5",
+                       120, stop="end_turn")
+        for zone in ("America/Los_Angeles", "Pacific/Auckland", "UTC"):
+            for offsetless_tokens in (40, 120, 500):
+                link = rec("2026-09-01T06:00:00", "r-link", "m-link", "claude-opus-5-5",
+                           offsetless_tokens, stop="end_turn")
+                for order, copies in enumerate(permutations((partial, complete, link))):
+                    with self.subTest(zone=zone, offsetless_tokens=offsetless_tokens, order=order):
+                        self.snapshot.unlink(missing_ok=True)
+                        write_records(self.projects / "demo" / "events.jsonl", copies)
+                        result, stderr = self.daily_json(zone=zone)
+                        self.assertEqual(list(result), ["2026-08-31"])
+                        row = result["2026-08-31"]
+                        self.assertEqual((row["requests"], row["output_tokens"]), (1, 120))
+                        self.assertAlmostEqual(row["cost"], 0.0024)
+                        self.assertIn("1 daily usage records excluded from totals", stderr)
+
+    def test_undated_only_response_does_not_create_a_daily_bucket(self):
+        for zone in ("America/Los_Angeles", "Pacific/Auckland", "UTC"):
+            with self.subTest(zone=zone):
+                self.snapshot.unlink(missing_ok=True)
+                records = [
+                    rec("2026-09-01T06:00:00", "r-undated", "m-undated", "claude-opus-5-5",
+                        100, stop="end_turn"),
+                    rec("unparseable", "r-undated", None, "claude-unknown", 250, stop="end_turn"),
+                    rec(None, None, "m-undated", "claude-opus-5-5", 500, stop="end_turn"),
+                ]
+                write_records(self.projects / "demo" / "events.jsonl", records)
+                result, stderr = self.daily_json(zone=zone)
+                self.assertEqual(result, {})
+                self.assertEqual(json.loads(self.snapshot.read_text())["records"], {})
+                self.assertIn("1 daily usage records excluded from totals", stderr)
+
+    def test_undated_full_pair_does_not_resolve_an_ambiguous_alias(self):
+        records = [
+            rec("2026-09-01T06:00:00", "r-ambiguous", "m-undated", "claude-opus-5-5",
+                500, stop="end_turn"),
+            rec("2026-09-01T05:00:00Z", "r-ambiguous", "m-dated", "claude-opus-5-5",
+                100, stop="end_turn"),
+            rec("2026-09-01T20:00:00Z", "r-ambiguous", None, "claude-opus-5-5",
+                250, stop="end_turn"),
+        ]
+        for zone in ("America/Los_Angeles", "Pacific/Auckland", "UTC"):
+            with self.subTest(zone=zone):
+                self.snapshot.unlink(missing_ok=True)
+                write_records(self.projects / "demo" / "events.jsonl", records)
+                result, stderr = self.daily_json(zone=zone)
+                self.assertEqual(list(result), ["2026-08-31"])
+                row = result["2026-08-31"]
+                self.assertEqual((row["requests"], row["output_tokens"]), (1, 100))
+                self.assertIn("1 ambiguous IDs", stderr)
 
     def assert_blocked_before_side_effects(self, path, diagnostic):
         (self.hist / ".git").mkdir(exist_ok=True)

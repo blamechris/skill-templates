@@ -4,7 +4,8 @@
 Each machine scans its own ~/.claude/projects/**/*.jsonl (deduped globally by
 message id + request id) and saves Pacific calendar days in its own
 daily-v3-<machine>.json snapshot. Daily timestamps require an explicit UTC
-offset or Z. Offsetless usage records are counted on stderr before deduplication.
+offset or Z. Offsetless records can link copies by ID, but their usage is
+excluded from daily totals and reported on stderr.
 The printed trend merges snapshots that share this daily basis.
 
 Daily mode stops if any daily snapshot is legacy, incompatible or corrupt.
@@ -137,9 +138,21 @@ def is_usage_record(record):
             and msg.get("model") != "<synthetic>" and not record.get("isApiErrorMessage"))
 
 
+class DailyResponses(Responses):
+    """Keep ID links from undated records and prefer timestamped usage."""
+
+    def _choose(self, prior, candidate, base=False):
+        selected = super()._choose(prior, candidate, base)
+        prior_dated = prior["record"]["timestamp"] is not None
+        candidate_dated = candidate["record"]["timestamp"] is not None
+        if prior_dated != candidate_dated:
+            return prior if prior_dated else candidate
+        return selected
+
+
 def selected_responses(*, daily=False):
     """One global pass over parent, child, streamed and copied assistant records."""
-    selected = Responses()
+    selected = DailyResponses() if daily else Responses()
     malformed = 0
     offsetless = 0
     for path in ROOT.rglob("*.jsonl"):
@@ -160,13 +173,12 @@ def selected_responses(*, daily=False):
                     malformed += 1      # skipped like invalid JSON, but counted (#467)
                     continue
                 if daily and is_usage_record(record):
-                    # An offsetless copy must not displace a timestamped response.
                     dt = daily_timestamp(record)
-                    if dt is None:
-                        continue
-                    if dt.utcoffset() is None:
-                        offsetless += 1
-                        continue
+                    if dt is None or dt.utcoffset() is None:
+                        if dt is not None:
+                            offsetless += 1
+                        # Preserve the IDs but prevent host-local clock conversion and pricing.
+                        record = dict(record, timestamp=None)
                 selected.add(record, str(path), line_no,
                              "child" if "subagents" in parts else "main")
     selected.selected  # finalize one-ID aliases after every pair has been observed
@@ -181,8 +193,8 @@ def selected_responses(*, daily=False):
         print("usage coverage: %d malformed transcript records skipped" % malformed,
               file=sys.stderr)
     if offsetless:
-        print(f"usage coverage: {offsetless} daily usage records excluded before deduplication "
-              "because timestamps lack a UTC offset", file=sys.stderr)
+        print(f"usage coverage: {offsetless} daily usage records excluded from totals "
+              "because timestamps lack a UTC offset. Their IDs can still link copies.", file=sys.stderr)
     return selected
 
 
@@ -201,6 +213,8 @@ def scan():
     pacific = ZoneInfo(PT_ZONE)
     for item in selected_responses(daily=True).rows():
         e = item["record"]
+        if e["timestamp"] is None:
+            continue
         msg = e["message"]
         u, model = msg["usage"], msg.get("model")
         try:
