@@ -23,8 +23,32 @@ and paused cost breaker remain unchanged until a separately approved rollout.
 5. First run of pace intentionally invalidates its old cache and anchors under
    `coherent-response-exact-rates-2026-09-30` and rebuilds from raw JSONL. Old
    meter readings and caps are retained, marked as incomparable until fresh
-   calibration or readings are captured. Trend writes `daily-v2-*` and
-   `weekly-v2-*` snapshots; do not overwrite old snapshots or benchmark rows.
+   calibration or readings are captured. The rate-card rollout introduced
+   `daily-v2-*` and `weekly-v2-*` snapshots. Keep old snapshots and benchmark
+   rows for audit.
+
+## Pacific daily trend compatibility (#395)
+
+The Pacific daily candidate records calendar days using `America/Los_Angeles` at
+midnight, including daylight saving transitions. Its `daily-v3-<machine>.json`
+file carries the daily basis separately from each day's rate card. Daily scans
+require transcript timestamps with an explicit UTC offset or `Z` for daily totals.
+Records without an eligible timestamp can still link copies by response IDs.
+The stderr count reports offsetless records whose usage was excluded. A response
+can still count through an eligible copy. Rescanning unchanged inputs keeps
+Pacific day buckets regardless of the host timezone.
+
+Before running daily mode, check that the history checkout and its upstream
+contain only compatible daily snapshots. Daily mode exits nonzero on legacy,
+incompatible, or corrupt daily snapshots from any machine. It checks the
+local files before sync and checks again after a pull before scanning and
+writing. The weekly readouts and Wednesday Pacific reset continue to use
+the existing weekly snapshots.
+
+Keep existing daily snapshots for audit. The old per-day aggregates cannot
+safely be rebucketed, even when the host's former timezone is known. Plan a
+separately approved rebuild from timestamped inputs and report gaps from pruned
+data before resuming daily collection. The candidate has no migration command.
 
 ## Checkpoint use and rollback
 

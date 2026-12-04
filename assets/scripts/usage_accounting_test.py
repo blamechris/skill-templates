@@ -15,8 +15,10 @@ import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta
 from decimal import Decimal
+from itertools import permutations
 from pathlib import Path
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -49,13 +51,16 @@ def pinned_timezone(name):
         time.tzset()
 
 
-def local_day(ts):
-    """Local calendar day of a fixture timestamp.
+def pacific_day(ts):
+    """Pacific calendar date of an aware fixture timestamp."""
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(
+        ZoneInfo("America/Los_Angeles")).date().isoformat()
 
-    Mirrors usage-trend.py's day bucketing (`fromisoformat(...).astimezone().strftime`),
-    which has no importable helper, so expected keys follow the zone in force.
-    """
-    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+
+def write_daily_fixture(path, records):
+    basis = {"schema": "usage-trend/daily-v3", "bucket_timezone": "America/Los_Angeles",
+             "bucket_boundary": "00:00"}
+    path.write_text(json.dumps({"basis": basis, "records": records}))
 
 
 def rec(ts, request, message, model, output, cache_read=0, cache_5m=0,
@@ -1043,7 +1048,7 @@ class UsageAccountingTests(unittest.TestCase):
                     "cost": 5.0, "cost_upper": 8.0,
                     "cache_ttl_unknown_tokens": 1000000, "unpriced_responses": 2,
                     "requests": 1, "sessions": 1}}
-                (Path(tmp) / "daily-v2-test.json").write_text(json.dumps(snapshot))
+                write_daily_fixture(Path(tmp) / "daily-v3-test.json", snapshot)
                 merged = trend.merged_history()["2026-09-30"]
                 self.assertEqual((merged["cost"], merged["cost_upper"]), (5, 8))
                 self.assertEqual(merged["cache_ttl_unknown_tokens"], 1000000)
@@ -1093,8 +1098,8 @@ class UsageAccountingTests(unittest.TestCase):
                           cache_read=300000, stop="end_turn")
             priced = rec("2026-10-01T17:09:00Z", "rp", "mp", "claude-sonnet-5-5", 9,
                          cache_read=100000, stop="end_turn")
-            day = local_day(unknown["timestamp"])
-            self.assertEqual(day, local_day(priced["timestamp"]))
+            day = pacific_day(unknown["timestamp"])
+            self.assertEqual(day, pacific_day(priced["timestamp"]))
             original_argv = sys.argv
             try:
                 sys.argv = ["usage-trend.py", "--no-sync"]
@@ -1712,6 +1717,278 @@ class SplitRuleTests(SessionFixture):
                          sorted([main, self.main_dir("-old")]))
 
 
+class TrendDailyTimezoneTests(SessionFixture):
+    def setUp(self):
+        super().setUp()
+        self.hist = self.home / ".claude" / "usage-history"
+        self.hist.mkdir()
+        self.snapshot = self.hist / "daily-v3-test.json"
+        self.machine_file = self.home / ".claude" / "machine-name"
+        self.trend = load("usage_trend_daily_timezone", HERE / "usage-trend.py")
+
+    def transcript(self, stamps):
+        write_records(self.projects / "demo" / "events.jsonl", [
+            rec(stamp, f"r-{i}", f"m-{i}", "claude-opus-5-5", 100, stop="end_turn")
+            for i, stamp in enumerate(stamps)
+        ])
+
+    def cli(self, *args, zone="UTC"):
+        env = dict(os.environ, HOME=str(self.home), TZ=zone)
+        return subprocess.run([sys.executable, "-B", str(HERE / "usage-trend.py"), *args],
+                              env=env, cwd=self.home, text=True, capture_output=True, timeout=30)
+
+    def daily_json(self, zone="UTC"):
+        self.machine_file.write_text("test\n")
+        result = self.cli("--no-sync", "--json", zone=zone)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout), result.stderr
+
+    def file_state(self):
+        return {str(path.relative_to(self.home)): (
+                    path.read_bytes() if path.is_file() else None, path.stat().st_mtime_ns)
+                for path in self.home.rglob("*")}
+
+    def test_distinct_instants_keep_their_pacific_day_across_host_timezone_changes(self):
+        self.transcript(["2026-09-01T05:00:00Z", "2026-09-01T20:00:00Z"])
+        baseline, _ = self.daily_json(zone="America/Los_Angeles")
+        original = self.snapshot.read_bytes()
+        for zone in ("Pacific/Auckland", "UTC", "America/Los_Angeles"):
+            with self.subTest(zone=zone):
+                result, stderr = self.daily_json(zone=zone)
+                self.assertEqual(result, baseline)
+                self.assertEqual(self.snapshot.read_bytes(), original)
+                self.assertEqual(stderr, "")
+        self.assertEqual({day: row["requests"] for day, row in baseline.items()},
+                         {"2026-08-31": 1, "2026-09-01": 1})
+        self.assertEqual(sum(row["output_tokens"] for row in baseline.values()), 200)
+        self.assertAlmostEqual(sum(row["cost"] for row in baseline.values()), 0.004)
+        self.assertFalse(any("requests_not_rescanned" in row for row in baseline.values()))
+        self.assertEqual(json.loads(original)["basis"], {
+            "schema": "usage-trend/daily-v3", "bucket_timezone": "America/Los_Angeles",
+            "bucket_boundary": "00:00",
+        })
+
+    def test_pacific_midnight_tracks_spring_and_fall_offsets(self):
+        self.transcript([
+            "2026-03-08T07:59:59Z", "2026-03-08T08:00:00Z",
+            "2026-03-09T06:59:59Z", "2026-03-09T07:00:00Z",
+            "2026-11-01T06:59:59Z", "2026-11-01T07:00:00Z",
+            "2026-11-01T01:30:00-07:00", "2026-11-01T08:30:00Z",
+            "2026-11-01T01:30:00-08:00",
+            "2026-11-02T07:59:59Z", "2026-11-02T08:00:00Z",
+        ])
+        result, _ = self.daily_json(zone="Pacific/Auckland")
+        self.assertEqual({day: row["requests"] for day, row in result.items()}, {
+            "2026-03-07": 1, "2026-03-08": 2, "2026-03-09": 1,
+            "2026-10-31": 1, "2026-11-01": 5, "2026-11-02": 1,
+        })
+
+    def test_daily_omits_offsetless_timestamps_and_counts_them_on_stderr(self):
+        self.transcript(["2026-09-01T05:00:00", "2026-09-01", "2026-09-01T05:00:00Z"])
+        for zone in ("America/Los_Angeles", "Pacific/Auckland", "UTC"):
+            with self.subTest(zone=zone):
+                result, stderr = self.daily_json(zone=zone)
+                self.assertEqual({day: row["requests"] for day, row in result.items()},
+                                 {"2026-08-31": 1})
+                self.assertIn("2 daily usage records excluded from totals", stderr)
+                self.assertIn("timestamps lack a UTC offset", stderr)
+
+    def test_offsetless_copies_cannot_displace_an_eligible_response(self):
+        aware = rec("2026-09-01T05:00:00Z", "r-mixed", "m-mixed", "claude-opus-5-5",
+                    100, stop="end_turn")
+        for zone in ("America/Los_Angeles", "Pacific/Auckland", "UTC"):
+            for offsetless_tokens in (100, 200):
+                offsetless = rec("2026-09-01T06:00:00", "r-mixed", "m-mixed",
+                                 "claude-opus-5-5", offsetless_tokens, stop="end_turn")
+                for records in ([aware, offsetless], [offsetless, aware]):
+                    with self.subTest(zone=zone, offsetless_tokens=offsetless_tokens,
+                                      offsetless_first=records[0] is offsetless):
+                        self.snapshot.unlink(missing_ok=True)
+                        write_records(self.projects / "demo" / "events.jsonl", records)
+                        result, stderr = self.daily_json(zone=zone)
+                        self.assertEqual(list(result), ["2026-08-31"])
+                        row = result["2026-08-31"]
+                        self.assertEqual((row["requests"], row["output_tokens"]), (1, 100))
+                        self.assertAlmostEqual(row["cost"], 0.002)
+                        self.assertIn("1 daily usage records excluded from totals", stderr)
+
+    def test_undated_full_pair_links_aware_one_id_copies_without_contributing_usage(self):
+        # The full pair is the only link between the request-only and message-only records.
+        partial = rec("2026-09-01T05:00:00Z", "r-link", None, "claude-opus-5-5", 100)
+        complete = rec("2026-09-01T05:00:00Z", None, "m-link", "claude-opus-5-5",
+                       120, stop="end_turn")
+        for zone in ("America/Los_Angeles", "Pacific/Auckland", "UTC"):
+            for offsetless_tokens in (40, 120, 500):
+                link = rec("2026-09-01T06:00:00", "r-link", "m-link", "claude-opus-5-5",
+                           offsetless_tokens, stop="end_turn")
+                for order, copies in enumerate(permutations((partial, complete, link))):
+                    with self.subTest(zone=zone, offsetless_tokens=offsetless_tokens, order=order):
+                        self.snapshot.unlink(missing_ok=True)
+                        write_records(self.projects / "demo" / "events.jsonl", copies)
+                        result, stderr = self.daily_json(zone=zone)
+                        self.assertEqual(list(result), ["2026-08-31"])
+                        row = result["2026-08-31"]
+                        self.assertEqual((row["requests"], row["output_tokens"]), (1, 120))
+                        self.assertAlmostEqual(row["cost"], 0.0024)
+                        self.assertIn("1 daily usage records excluded from totals", stderr)
+
+    def test_undated_only_response_does_not_create_a_daily_bucket(self):
+        for zone in ("America/Los_Angeles", "Pacific/Auckland", "UTC"):
+            with self.subTest(zone=zone):
+                self.snapshot.unlink(missing_ok=True)
+                records = [
+                    rec("2026-09-01T06:00:00", "r-undated", "m-undated", "claude-opus-5-5",
+                        100, stop="end_turn"),
+                    rec("unparseable", "r-undated", None, "claude-unknown", 250, stop="end_turn"),
+                    rec(None, None, "m-undated", "claude-opus-5-5", 500, stop="end_turn"),
+                ]
+                write_records(self.projects / "demo" / "events.jsonl", records)
+                result, stderr = self.daily_json(zone=zone)
+                self.assertEqual(result, {})
+                self.assertEqual(json.loads(self.snapshot.read_text())["records"], {})
+                self.assertIn("1 daily usage records excluded from totals", stderr)
+
+    def test_undated_full_pair_does_not_resolve_an_ambiguous_alias(self):
+        records = [
+            rec("2026-09-01T06:00:00", "r-ambiguous", "m-undated", "claude-opus-5-5",
+                500, stop="end_turn"),
+            rec("2026-09-01T05:00:00Z", "r-ambiguous", "m-dated", "claude-opus-5-5",
+                100, stop="end_turn"),
+            rec("2026-09-01T20:00:00Z", "r-ambiguous", None, "claude-opus-5-5",
+                250, stop="end_turn"),
+        ]
+        for zone in ("America/Los_Angeles", "Pacific/Auckland", "UTC"):
+            with self.subTest(zone=zone):
+                self.snapshot.unlink(missing_ok=True)
+                write_records(self.projects / "demo" / "events.jsonl", records)
+                result, stderr = self.daily_json(zone=zone)
+                self.assertEqual(list(result), ["2026-08-31"])
+                row = result["2026-08-31"]
+                self.assertEqual((row["requests"], row["output_tokens"]), (1, 100))
+                self.assertIn("1 ambiguous IDs", stderr)
+
+    def assert_blocked_before_side_effects(self, path, diagnostic):
+        (self.hist / ".git").mkdir(exist_ok=True)
+        before = self.file_state()
+        with mock.patch.object(sys, "argv", ["usage-trend.py"]), \
+                mock.patch.object(self.trend, "machine_name") as machine, \
+                mock.patch.object(self.trend, "git") as git, \
+                mock.patch.object(self.trend, "scan") as scan, \
+                mock.patch.object(self.trend, "write_atomic") as write:
+            with self.assertRaisesRegex(SystemExit, diagnostic):
+                self.trend.main()
+            for action in (machine, git, scan, write):
+                action.assert_not_called()
+        result = self.cli("--json")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(path.name, result.stderr)
+        self.assertRegex(result.stderr, diagnostic)
+        self.assertEqual(self.file_state(), before)
+
+    def test_legacy_daily_files_block_daily_mode_and_leave_every_file_untouched(self):
+        self.transcript(["2026-09-01T05:00:00Z"])
+        write_daily_fixture(self.snapshot, {})
+        for name in ("daily-test.json", "daily-v2-test.json", "daily-other.json", "daily-v2-other.json"):
+            with self.subTest(name=name):
+                path = self.hist / name
+                path.write_bytes(b"not JSON" if name == "daily-other.json" else b"{}")
+                try:
+                    self.assert_blocked_before_side_effects(path, "incompatible legacy daily snapshots")
+                finally:
+                    path.unlink()
+        self.assertFalse(self.machine_file.exists())
+
+    def test_incompatible_or_corrupt_versioned_snapshots_block_daily_even_on_other_machines(self):
+        write_daily_fixture(self.snapshot, {})
+        document = json.loads(self.snapshot.read_text())
+        cases = (
+            (self.snapshot.name, "incompatible daily basis", json.dumps({"records": {}})),
+            ("daily-v3-other.json", "incompatible daily basis",
+             json.dumps({**document, "basis": {**document["basis"], "bucket_timezone": "UTC"}})),
+            ("daily-v3-other.json", "incompatible daily basis",
+             json.dumps({**document, "basis": {**document["basis"], "bucket_boundary": "15:59"}})),
+            (self.snapshot.name, "cannot read daily snapshot", '{"records":'),
+            (self.snapshot.name, "duplicate JSON key",
+             json.dumps(document)[:-1] + ', "basis": ' + json.dumps(document["basis"]) + '}'),
+            ("daily-v3-other.json", "corrupt daily snapshot",
+             json.dumps({**document, "records": []})),
+            ("daily-v3-other.json", "corrupt daily snapshot",
+             json.dumps({**document, "records": {
+                 "2026-09-01": {"rate_card": RATE_CARD_VERSION, "requests": "twenty"},
+             }})),
+        )
+        for name, diagnostic, content in cases:
+            with self.subTest(name=name, diagnostic=diagnostic):
+                path = self.hist / name
+                path.write_text(content)
+                try:
+                    self.assert_blocked_before_side_effects(path, diagnostic)
+                finally:
+                    path.unlink()
+                    write_daily_fixture(self.snapshot, {})
+
+    def test_fractional_or_missing_observation_counts_refuse_the_daily_snapshot(self):
+        cases = [
+            (self.snapshot, {"requests": 1.5}, "invalid daily count"),
+            (self.hist / "daily-v3-other.json", {"cost": 0.01}, "missing positive daily response count"),
+            (self.snapshot, {"requests": 0, "unpriced_responses": 0},
+             "missing positive daily response count"),
+        ]
+        for field in ("output_tokens", "cache_read_tokens", "cache_ttl_unknown_tokens",
+                      "sessions", "requests_not_rescanned", "unpriced_responses",
+                      "geo_unknown_responses", "token_observed_responses"):
+            cases.append((self.hist / "daily-v3-other.json", {"requests": 1, field: 0.5},
+                          "invalid daily count"))
+        for path, counts, diagnostic in cases:
+            with self.subTest(name=path.name, counts=counts):
+                write_daily_fixture(path, {"2026-09-01": {"rate_card": RATE_CARD_VERSION, **counts}})
+                try:
+                    self.assert_blocked_before_side_effects(path, diagnostic)
+                finally:
+                    path.unlink()
+
+    def test_accepts_integral_counts_fractional_costs_and_sparse_rate_card_rows(self):
+        write_daily_fixture(self.snapshot, {
+            "2026-08-30": {"rate_card": RATE_CARD_VERSION, "unpriced_responses": 2.0},
+            "2026-08-31": {"rate_card": RATE_CARD_VERSION, "requests": 1.0, "cost": 0.00125},
+            "2026-09-01": {"rate_card": "older-card", "requests_not_rescanned": 3.0},
+        })
+        result, stderr = self.daily_json()
+        self.assertEqual(stderr, "")
+        self.assertEqual(result["2026-08-30"]["unpriced_responses"], 2)
+        self.assertEqual(result["2026-08-31"]["cost"], 0.00125)
+        self.assertEqual(result["2026-09-01"]["requests_not_rescanned"], 3)
+        self.assertFalse(result["2026-09-01"]["transcripts_left"])
+
+    def test_rechecks_history_if_sync_introduces_legacy_data(self):
+        legacy = self.hist / "daily-v2-other.json"
+        with mock.patch.object(sys, "argv", ["usage-trend.py"]), \
+                mock.patch.object(self.trend, "has_remote", return_value=True), \
+                mock.patch.object(self.trend, "sync_pull", side_effect=lambda: legacy.write_bytes(b"{}")), \
+                mock.patch.object(self.trend, "scan") as scan, \
+                mock.patch.object(self.trend, "sync_push") as push:
+            with self.assertRaisesRegex(SystemExit, legacy.name):
+                self.trend.main()
+            scan.assert_not_called()
+            push.assert_not_called()
+        self.assertFalse(self.machine_file.exists())
+        self.assertFalse(self.snapshot.exists())
+        self.assertEqual(legacy.read_bytes(), b"{}")
+
+    def test_daily_legacy_snapshots_do_not_block_weekly_mode(self):
+        path = self.hist / "daily-v2-other.json"
+        path.write_bytes(b"not JSON")
+        self.machine_file.write_text("test\n")
+        self.transcript(["2026-09-02T22:58:59Z", "2026-09-02T22:59:00Z"])
+        before = self.file_state()
+        result = self.cli("--week", zone="Pacific/Auckland")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2026-09-02", result.stdout)
+        self.assertIn("2026-09-09", result.stdout)
+        self.assertEqual(self.file_state(), before)
+
+
 class TrendPartialPeriodTests(SessionFixture):
     """usage-trend.py after a rate-card change (skill-templates#392): a period whose transcripts
     are partly pruned is repriced from what is left, and must say so. The module is loaded under
@@ -1728,11 +2005,7 @@ class TrendPartialPeriodTests(SessionFixture):
         self.assertEqual(self.trend.HIST_DIR, self.home / ".claude" / "usage-history")
         self.hist = self.trend.HIST_DIR
         self.hist.mkdir(parents=True)
-        self.day = self.local_day(self.TS)
-
-    @staticmethod
-    def local_day(ts):
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+        self.day = pacific_day(self.TS)
 
     def transcript(self, name, count, ts=None, model="claude-opus-5-5"):
         write_records(self.trend.ROOT / "-demo" / (name + ".jsonl"),
@@ -1746,8 +2019,12 @@ class TrendPartialPeriodTests(SessionFixture):
                            100, stop="end_turn") for i, ts in enumerate(stamps)])
 
     def earlier(self, kind, periods):
-        """The pre-v2 snapshot file: no rate_card, only `requests`, and dollars from another card."""
+        """Prior-rate data in a compatible daily snapshot or the weekly pre-v2 file."""
         old = self.OLD_DOLLARS
+        if kind == "daily":
+            self.daily_file("test", {day: {"requests": count, "cost": old, "rate_card": "older-card"}
+                                     for day, count in periods.items()})
+            return
         (self.hist / ("%s-test.json" % kind)).write_text(json.dumps({
             period: {"requests": float(count), "cost": old, "cost_main": old, "cost_sub": 0.0,
                      "tier_opus": old, "output_tokens": 1.0}
@@ -1756,7 +2033,12 @@ class TrendPartialPeriodTests(SessionFixture):
     def v2_file(self, kind, machine, records):
         (self.hist / ("%s-v2-%s.json" % (kind, machine))).write_text(json.dumps(records))
 
+    def daily_file(self, machine, records):
+        write_daily_fixture(self.hist / f"daily-v3-{machine}.json", records)
+
     def persisted(self, kind):
+        if kind == "daily":
+            return json.loads((self.hist / "daily-v3-test.json").read_text())["records"]
         return json.loads((self.hist / ("%s-v2-test.json" % kind)).read_text())
 
     def run_trend(self, entry, *argv):
@@ -1825,10 +2107,9 @@ class TrendPartialPeriodTests(SessionFixture):
         self.assertTrue(self.row(out, self.day).startswith(self.day + "!"))
         footer = self.footer(out)
         self.assertIn("1 of the 1 day(s) shown were read at under 99.5% of the responses an earlier "
-                      "snapshot recorded for that local day; 0 recorded day(s) in the whole history "
+                      "snapshot recorded for that Pacific day; 0 recorded day(s) in the whole history "
                       "have nothing read", footer)
-        self.assertIn("transcripts were pruned", footer)
-        self.assertIn("another timezone", footer)
+        self.assertIn("Some transcripts may have been pruned", footer)
         self.assertNotIn("no transcripts left", out)
         self.assertEqual(self.block(out, "partial days shown:"),
                          ["  %s: read 40 of 100 requests on record (40.0%%)" % self.day])
@@ -1909,9 +2190,9 @@ class TrendPartialPeriodTests(SessionFixture):
             self.transcript("d%d" % i, 3, ts)
         self.earlier("daily", {"2026-06-01": 50})                          # no transcripts left
         out = self.daily()
-        self.assertIn("  1 more before %s (--all lists them)" % self.local_day(stamps[1]), out)
+        self.assertIn("  1 more before %s (--all lists them)" % pacific_day(stamps[1]), out)
         self.assertEqual(self.block(out, "recorded days with nothing read (no row: no dollars on this card):"),
-                         ["  1 more before %s (--all lists them)" % self.local_day(stamps[1])])
+                         ["  1 more before %s (--all lists them)" % pacific_day(stamps[1])])
         self.assertIn("  2026-06-01: 50 requests on record, nothing read",
                       self.daily("--all"))
 
@@ -1975,16 +2256,16 @@ class TrendPartialPeriodTests(SessionFixture):
         t1, t2 = "2026-09-01T12:00:00Z", "2026-09-02T12:00:00Z"
         self.transcript("a", 998, t1)
         self.transcript("b", 994, t2)
-        self.earlier("daily", {self.local_day(t1): 1000, self.local_day(t2): 1000})
+        self.earlier("daily", {pacific_day(t1): 1000, pacific_day(t2): 1000})
         out = self.daily()
-        self.assertNotIn("!", self.row(out, self.local_day(t1)))
-        self.assertTrue(self.row(out, self.local_day(t2)).startswith(self.local_day(t2) + "!"))
+        self.assertNotIn("!", self.row(out, pacific_day(t1)))
+        self.assertTrue(self.row(out, pacific_day(t2)).startswith(pacific_day(t2) + "!"))
         self.assertIn("1 of the 2 day(s) shown", self.footer(out))
         self.assertIn("under 99.5% of the responses", self.footer(out))
         self.assertNotIn("under 100%", self.footer(out))
         saved = self.persisted("daily")
-        self.assertEqual(saved[self.local_day(t1)]["requests_not_rescanned"], 2)   # persisted, not marked
-        self.assertEqual(saved[self.local_day(t2)]["requests_not_rescanned"], 6)
+        self.assertEqual(saved[pacific_day(t1)]["requests_not_rescanned"], 2)   # persisted, not marked
+        self.assertEqual(saved[pacific_day(t2)]["requests_not_rescanned"], 6)
 
     # ---- periods with nothing read
 
@@ -2008,7 +2289,7 @@ class TrendPartialPeriodTests(SessionFixture):
         t1, t2 = "2026-08-10T12:00:00Z", "2026-08-20T12:00:00Z"
         self.transcript_days("a", [t1] * 40)
         self.transcript_days("b", [t2] * 40)
-        d1, d2 = self.local_day(t1), self.local_day(t2)
+        d1, d2 = pacific_day(t1), pacific_day(t2)
         self.earlier("daily", {d1: 40, d2: 40, "2026-08-15": 70, "2026-07-08": 120, "2026-07-09": 80})
         out = self.daily()
         heading = "recorded days with nothing read (no row: no dollars on this card):"
@@ -2030,9 +2311,9 @@ class TrendPartialPeriodTests(SessionFixture):
         stamps = [(datetime(2026, 7, 1) + timedelta(days=i)).strftime("%Y-%m-%dT12:00:00Z")
                   for i in range(36) if datetime(2026, 7, 1) + timedelta(days=i) != skip]
         self.transcript_days("a", stamps)
-        read_days = [self.local_day(ts) for ts in stamps]
-        gap = self.local_day("2026-07-20T12:00:00Z")
-        before = [self.local_day("2026-06-10T12:00:00Z"), self.local_day("2026-06-11T12:00:00Z")]
+        read_days = [pacific_day(ts) for ts in stamps]
+        gap = pacific_day("2026-07-20T12:00:00Z")
+        before = [pacific_day("2026-06-10T12:00:00Z"), pacific_day("2026-06-11T12:00:00Z")]
         self.earlier("daily", {gap: 50, before[0]: 20, before[1]: 30})
         out = self.daily()
         shown = read_days[-30:]
@@ -2050,7 +2331,7 @@ class TrendPartialPeriodTests(SessionFixture):
         stamps = ["2026-08-%02dT12:00:00Z" % d for d in range(1, 13)]
         for i, ts in enumerate(stamps):
             self.transcript("d%d" % i, 10 + i, ts)
-        self.earlier("daily", {self.local_day(ts): 100 for ts in stamps})
+        self.earlier("daily", {pacific_day(ts): 100 for ts in stamps})
         out = self.daily()
         lines = self.block(out, "partial days shown:")
         self.assertEqual(len(lines), 11)
@@ -2072,7 +2353,7 @@ class TrendPartialPeriodTests(SessionFixture):
         self.transcript("a", 40, stamps["a"])
         self.transcript("b", 200, stamps["b"])
         self.transcript("c", 10, stamps["c"])
-        days = {k: self.local_day(v) for k, v in stamps.items()}
+        days = {k: pacific_day(v) for k, v in stamps.items()}
         self.earlier("daily", {days["a"]: 100, days["b"]: 201, days["c"]: 10, "2026-08-01": 50})
         out = self.daily()
         merged = json.loads(self.daily("--json"))
@@ -2100,8 +2381,7 @@ class TrendPartialPeriodTests(SessionFixture):
         self.earlier("daily", {self.day: 100})
         self.week("--write")
         self.daily()
-        for kind in ("weekly", "daily"):
-            (self.hist / ("%s-test.json" % kind)).unlink()   # only the v2 records carry the count now
+        (self.hist / "weekly-test.json").unlink()  # only the current snapshots carry the count now
         out = self.week("--write")
         self.assertIn(self.WEEK + " 40.0% (40 of 100)", out)
         self.assertTrue(self.row(self.daily(), self.day).startswith(self.day + "!"))
@@ -2118,14 +2398,10 @@ class TrendPartialPeriodTests(SessionFixture):
         # the upgrade path: v2 records written before any shortfall was tracked
         record = {"rate_card": RATE_CARD_VERSION, "requests": 40, "cost": 0.08, "cost_upper": 0.08}
         self.v2_file("weekly", "test", {self.WEEK: dict(record)})
-        self.v2_file("daily", "test", {self.day: dict(record)})
         self.earlier("weekly", {self.WEEK: 100})
-        self.earlier("daily", {self.day: 100})
         out = self.week("--write")
         self.assertTrue(self.row(out, self.WEEK).startswith(self.WEEK + " !"))
         self.assertEqual(self.persisted("weekly")[self.WEEK]["requests_not_rescanned"], 60)
-        self.assertTrue(self.row(self.daily(), self.day).startswith(self.day + "!"))
-        self.assertEqual(self.persisted("daily")[self.day]["requests_not_rescanned"], 60)
 
     def test_an_inherited_mark_shrinks_and_clears_as_the_scan_reads_more(self):
         self.transcript("s1", 40)
@@ -2234,7 +2510,7 @@ class TrendPartialPeriodTests(SessionFixture):
         other = {"rate_card": RATE_CARD_VERSION, "requests": 100, "requests_not_rescanned": 100,
                  "cost": 1.0, "cost_main": 1.0}
         self.v2_file("weekly", "other", {self.WEEK: other})
-        self.v2_file("daily", "other", {self.day: other})
+        self.daily_file("other", {self.day: other})
         # read 200; short 50 + 100 = 150; on record 350 (a max-based mark would say 200 or 150)
         self.assertIn(self.WEEK + " 57.1% (200 of 350)", self.footer(self.week()))
         self.daily()
@@ -2246,7 +2522,7 @@ class TrendPartialPeriodTests(SessionFixture):
         other = {"rate_card": RATE_CARD_VERSION, "requests": 100, "requests_not_rescanned": 20,
                  "cost": 1.0, "cost_main": 1.0}
         self.v2_file("weekly", "other", {self.WEEK: other})
-        self.v2_file("daily", "other", {self.day: other})
+        self.daily_file("other", {self.day: other})
         self.earlier("weekly", {self.WEEK: 150})            # this machine: no transcripts at all
         self.earlier("daily", {self.day: 150})
         weekly = self.trend.merged_weekly({}, "test", False)[self.WEEK]
@@ -2257,7 +2533,8 @@ class TrendPartialPeriodTests(SessionFixture):
         # an other-card record that itself carries a shortfall contributes its ON-RECORD count
         older = {"rate_card": "older-card", "requests": 80, "requests_not_rescanned": 20}
         self.v2_file("weekly", "test", {"2026-08-05": older})
-        self.v2_file("daily", "test", {"2026-08-05": older})
+        self.daily_file("test", {self.day: {"rate_card": "older-card", "requests": 150},
+                                 "2026-08-05": older})
         self.assertEqual(self.trend.merged_weekly({}, "test", False)["2026-08-05"],
                          {"requests_not_rescanned": 100})
         self.assertEqual(self.trend.merged_history("test")["2026-08-05"]["requests_not_rescanned"], 100)
@@ -2270,7 +2547,7 @@ class TrendPartialPeriodTests(SessionFixture):
                  "cost_upper": self.OLD_DOLLARS, "cost_main": self.OLD_DOLLARS,
                  "tier_opus": self.OLD_DOLLARS, "tier_cost": {"opus": self.OLD_DOLLARS}}
         self.v2_file("weekly", "other", {"2026-08-05": older})
-        self.v2_file("daily", "other", {"2026-08-05": older})
+        self.daily_file("other", {"2026-08-05": older})
         weekly = self.trend.merged_weekly({}, "test", False)
         daily = self.trend.merged_history("test")
         self.assertEqual(set(weekly[self.WEEK]), {"requests_not_rescanned"})
@@ -2351,27 +2628,7 @@ class TrendPartialPeriodTests(SessionFixture):
         self.assertTrue(row.startswith(week + " *!"))
         self.assertRegex(row, r"^%s \*!\s+\$" % week)
 
-    # ---- timezone, and corrupt files
-
-    def test_a_snapshot_taken_in_another_timezone_names_that_cause(self):
-        old_tz = os.environ.get("TZ")
-        def restore():
-            if old_tz is None:
-                os.environ.pop("TZ", None)
-            else:
-                os.environ["TZ"] = old_tz
-            time.tzset()
-        self.addCleanup(restore)
-        self.transcript("a", 48, "2026-09-01T05:00:00Z")
-        self.transcript("b", 48, "2026-09-01T20:00:00Z")
-        self.earlier("daily", {"2026-09-01": 96})        # as a UTC scan would have bucketed it
-        os.environ["TZ"] = "Asia/Tokyo"                 # 05:00Z is 14:00 on the 1st, 20:00Z is 05:00 on the 2nd
-        time.tzset()
-        out = self.daily()
-        self.assertTrue(self.row(out, "2026-09-01").startswith("2026-09-01!"))
-        self.assertIn("pruned", self.footer(out))
-        self.assertIn("another timezone", self.footer(out))
-        self.assertEqual(self.persisted("daily")["2026-09-01"]["requests_not_rescanned"], 48)
+    # ---- corrupt files and atomic writes
 
     def test_count_and_read_records_tolerate_malformed_values_and_files(self):
         trend = self.trend
@@ -2388,15 +2645,12 @@ class TrendPartialPeriodTests(SessionFixture):
         path.write_text(json.dumps({"a": {"requests": 1}, "b": 3, "c": [1]}))
         self.assertEqual(trend.read_records(path), {"a": {"requests": 1}})
 
-    def test_a_corrupt_snapshot_file_other_than_this_machines_own_daily_v2_is_ignored_in_every_mode(self):
-        """Covers daily-test (pre-v2), weekly-test (pre-v2), daily-v2-other, weekly-v2-other and
-        this machine's own weekly-v2-test. NOT this machine's own daily-v2-test: that read is
-        fail-closed on purpose (next test), because treating it as empty would overwrite it."""
+    def test_corrupt_weekly_snapshots_are_ignored_in_read_only_weekly_views(self):
+        """Pre-v2 and current weekly readers still ignore corrupt weekly snapshots."""
         self.transcript("s1", 40)
         script = str(HERE / "usage-trend.py")
-        corrupt = ("daily-test.json", "weekly-test.json", "daily-v2-other.json",
-                   "weekly-v2-other.json", "weekly-v2-test.json")
-        modes = (["--no-sync"], ["--no-sync", "--json"], ["--week"], ["--week", "--oneline"])
+        corrupt = ("weekly-test.json", "weekly-v2-other.json", "weekly-v2-test.json")
+        modes = (["--week"], ["--week", "--oneline"])
         def run_all():
             done = [subprocess.run([sys.executable, script, *argv], capture_output=True, text=True)
                     for argv in modes]
@@ -2411,15 +2665,6 @@ class TrendPartialPeriodTests(SessionFixture):
         self.assertEqual(run_all(), with_corrupt)       # the corrupt files were ignored, not half-read
 
 
-    def test_a_corrupt_own_daily_v2_file_stays_fail_closed_and_is_left_untouched(self):
-        self.transcript("s1", 40)
-        own = self.hist / "daily-v2-test.json"
-        own.write_bytes(b'{"2026-09-01": {"requests": 4')          # a truncated write
-        with self.assertRaises(ValueError):
-            self.daily()
-        self.assertEqual(own.read_bytes(), b'{"2026-09-01": {"requests": 4')
-        self.assertEqual([p.name for p in self.hist.iterdir() if p.name.endswith(".tmp")], [])
-
     def snapshot_names(self):
         return sorted(p.name for p in self.hist.iterdir())
 
@@ -2433,7 +2678,7 @@ class TrendPartialPeriodTests(SessionFixture):
         with mock.patch.object(self.trend.os, "replace", spy):
             self.daily()
             self.week("--write")
-        self.assertEqual([dst.name for _, dst, _ in calls], ["daily-v2-test.json", "weekly-v2-test.json"])
+        self.assertEqual([dst.name for _, dst, _ in calls], ["daily-v3-test.json", "weekly-v2-test.json"])
         for src, dst, body in calls:
             self.assertNotEqual(src, dst)
             self.assertEqual(src.parent, dst.parent)               # same filesystem: the replace is atomic
@@ -2449,13 +2694,13 @@ class TrendPartialPeriodTests(SessionFixture):
         try:
             self.daily()
             self.week("--write")
-            for name in ("daily-v2-test.json", "weekly-v2-test.json"):
+            for name in ("daily-v3-test.json", "weekly-v2-test.json"):
                 self.assertEqual((self.hist / name).stat().st_mode & 0o777, 0o644, name)
                 (self.hist / name).chmod(0o640)
             self.transcript("s2", 10, "2026-09-02T12:00:00Z")
             self.daily()
             self.week("--write")
-            for name in ("daily-v2-test.json", "weekly-v2-test.json"):
+            for name in ("daily-v3-test.json", "weekly-v2-test.json"):
                 self.assertEqual((self.hist / name).stat().st_mode & 0o777, 0o640, name)
         finally:
             os.umask(umask)

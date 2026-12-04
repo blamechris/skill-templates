@@ -2,10 +2,15 @@
 """usage-trend: track Claude Code token spend over time, across machines.
 
 Each machine scans its own ~/.claude/projects/**/*.jsonl (deduped globally by
-message id + request id) and merges the per-day aggregates into its own
-versioned snapshot file, daily-v2-<machine>.json, inside this directory. Because every
-machine writes only its own file, git sync never conflicts. The printed
-trend merges all machines' files.
+message id + request id) and saves Pacific calendar days in its own
+daily-v3-<machine>.json snapshot. Daily timestamps require an explicit UTC
+offset or Z. Offsetless records can link copies by ID, but their usage is
+excluded from daily totals and reported on stderr.
+The printed trend merges snapshots that share this daily basis.
+
+Daily mode stops if any daily snapshot is legacy, incompatible or corrupt.
+The error identifies the file. Existing snapshots need a separate reviewed
+migration. This command provides no automatic conversion.
 
 Usage:
   python3 ~/.claude/scripts/usage-trend.py            # scan, sync, print last 30 days
@@ -38,28 +43,37 @@ read under 99.5% of the responses an earlier snapshot recorded for it is marked 
 floor: a smaller shortfall is persisted but not marked. `--week`, the vault and `--json`
 show a shortfall under it (the vault and `--json` carry every one); the daily console does
 not list it, only marked days and days with nothing read. Every view that lists a period
-gives the counts (read and on record); `--json` carries them per day. A week is bucketed on the fixed
-US-Pacific reset boundary, so a shortfall there means pruned transcripts. A DAY is
-bucketed in this machine's local time: a snapshot taken in another timezone files the same
-responses under different days, which reads as a shortfall just as pruning does, so a
-marked day names both causes. See "partial periods" below.
+gives the counts (read and on record); `--json` carries them per day. A week uses
+the Pacific reset boundary and a day uses Pacific midnight. See "partial periods"
+below.
 """
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from usage_accounting import RATES, RATE_CARD_VERSION, Responses, price_usage, record_problem, token_split
 
 ROOT = Path.home() / ".claude" / "projects"
 HIST_DIR = Path.home() / ".claude" / "usage-history"
 MACHINE_FILE = Path.home() / ".claude" / "machine-name"
+
+PT_ZONE = "America/Los_Angeles"
+DAILY_PREFIX = "daily-v3-"
+DAILY_BASIS = {
+    "schema": "usage-trend/daily-v3",
+    "bucket_timezone": PT_ZONE,
+    "bucket_boundary": "00:00",
+}
 
 PRICING = [(model, (float(rate[0]), float(rate[1])))
            for model, rate in RATES.items()]
@@ -105,10 +119,42 @@ def cost_usd(u, model):
     return float(price_usage(u, model)["lower_usd"])
 
 
-def selected_responses():
+def daily_timestamp(record):
+    value = record.get("timestamp")
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def is_usage_record(record):
+    """Match the records Responses.add would put into duplicate selection."""
+    if record.get("type") != "assistant":
+        return False
+    msg = record.get("message") or {}
+    return (isinstance(msg.get("usage"), dict)
+            and msg.get("model") != "<synthetic>" and not record.get("isApiErrorMessage"))
+
+
+class DailyResponses(Responses):
+    """Keep ID links from undated records and prefer timestamped usage."""
+
+    def _choose(self, prior, candidate, base=False):
+        selected = super()._choose(prior, candidate, base)
+        prior_dated = prior["record"]["timestamp"] is not None
+        candidate_dated = candidate["record"]["timestamp"] is not None
+        if prior_dated != candidate_dated:
+            return prior if prior_dated else candidate
+        return selected
+
+
+def selected_responses(*, daily=False):
     """One global pass over parent, child, streamed and copied assistant records."""
-    selected = Responses()
+    selected = DailyResponses() if daily else Responses()
     malformed = 0
+    offsetless = 0
     for path in ROOT.rglob("*.jsonl"):
         parts = path.parts
         if "memory" in parts or "tool-results" in parts:
@@ -126,6 +172,13 @@ def selected_responses():
                 if record_problem(record):
                     malformed += 1      # skipped like invalid JSON, but counted (#467)
                     continue
+                if daily and is_usage_record(record):
+                    dt = daily_timestamp(record)
+                    if dt is None or dt.utcoffset() is None:
+                        if dt is not None:
+                            offsetless += 1
+                        # Preserve the IDs but prevent host-local clock conversion and pricing.
+                        record = dict(record, timestamp=None)
                 selected.add(record, str(path), line_no,
                              "child" if "subagents" in parts else "main")
     selected.selected  # finalize one-ID aliases after every pair has been observed
@@ -139,6 +192,9 @@ def selected_responses():
     if malformed:
         print("usage coverage: %d malformed transcript records skipped" % malformed,
               file=sys.stderr)
+    if offsetless:
+        print(f"usage coverage: {offsetless} daily usage records excluded from totals "
+              "because timestamps lack a UTC offset. Their IDs can still link copies.", file=sys.stderr)
     return selected
 
 
@@ -154,15 +210,16 @@ def scan():
     days = defaultdict(lambda: defaultdict(float))
     tiers = defaultdict(lambda: defaultdict(float))
     sessions = defaultdict(set)
-    for item in selected_responses().rows():
+    pacific = ZoneInfo(PT_ZONE)
+    for item in selected_responses(daily=True).rows():
         e = item["record"]
-        msg = e.get("message") or {}
-        u, model, ts = msg["usage"], msg.get("model"), e.get("timestamp")
-        if not isinstance(ts, str) or not ts:     # undated, like an unparseable one (#469)
+        if e["timestamp"] is None:
             continue
+        msg = e["message"]
+        u, model = msg["usage"], msg.get("model")
         try:
-            day = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
-        except ValueError:
+            day = daily_timestamp(e).astimezone(pacific).date().isoformat()
+        except OverflowError:
             continue
         d = days[day]
         try:
@@ -274,7 +331,7 @@ def read_records(path):
 
 
 def merge_period_records(own_hist, fresh, earlier_hist):
-    """Fold a scan into this machine's persisted v2 records, in place.
+    """Fold a scan into this machine's persisted period records, in place.
 
     Dollars and the read count follow the existing rule: transcripts prune whole files,
     so the same-card record that saw more requests wins, and a record under another
@@ -407,12 +464,84 @@ def write_atomic(path, text):
         raise
 
 
-def merge_own(fresh, own_file, earlier_file=None):
-    # Read unguarded on purpose: treating a corrupt own file as empty would overwrite it.
-    hist = json.loads(own_file.read_text()) if own_file.exists() else {}
-    merge_period_records(hist, fresh, read_records(earlier_file) if earlier_file else {})
-    write_atomic(own_file, json.dumps(dict(sorted(hist.items())), indent=1))
-    return hist
+def valid_daily_number(value):
+    return type(value) in (int, float) and value >= 0 and math.isfinite(value)
+
+
+def valid_daily_count(value):
+    return valid_daily_number(value) and value % 1 == 0
+
+
+def unique_daily_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate JSON key")
+        fields[key] = value
+    return fields
+
+
+def read_daily_snapshot(path):
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("expected a regular file")
+        snapshot = json.loads(path.read_text(), object_pairs_hook=unique_daily_fields)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"usage-trend: cannot read daily snapshot {path.name!r}: {exc}") from exc
+    if not isinstance(snapshot, dict) or snapshot.get("basis") != DAILY_BASIS:
+        raise SystemExit(f"usage-trend: incompatible daily basis in {path.name!r}. "
+                         "A reviewed migration is required for America/Los_Angeles daily history.")
+
+    records = snapshot.get("records")
+    try:
+        if not isinstance(records, dict):
+            raise ValueError("expected a records object")
+        money_fields = {"cost", "cost_upper", "cache_read_cost"}
+        count_fields = _day_bucket().keys() - money_fields - {"machines", "tier_cost"}
+        count_fields.add("requests_not_rescanned")
+        for day, record in records.items():
+            if date.fromisoformat(day).isoformat() != day or not isinstance(record, dict):
+                raise ValueError(f"invalid record for {day!r}")
+            card = record.get("rate_card")
+            if not isinstance(card, str) or not card:
+                raise ValueError(f"missing or invalid rate card for {day!r}")
+            tiers = record.get("tier_cost", {})
+            if not all(valid_daily_count(record[key]) for key in count_fields & record.keys()):
+                raise ValueError(f"invalid daily count for {day!r}")
+            if (not isinstance(tiers, dict)
+                    or not all(valid_daily_number(amount) for amount in tiers.values())
+                    or not all(valid_daily_number(record[key]) for key in money_fields & record.keys())):
+                raise ValueError(f"invalid daily cost for {day!r}")
+            if not responses_on_record(record):
+                raise ValueError(f"missing positive daily response count for {day!r}")
+    except (ValueError, OverflowError) as exc:
+        raise SystemExit(f"usage-trend: corrupt daily snapshot {path.name!r}: {exc}") from exc
+    return records
+
+
+def daily_snapshots():
+    """Require a compatible daily basis across every machine before modifying history."""
+    try:
+        paths = sorted(path for path in HIST_DIR.iterdir()
+                       if path.name.startswith("daily-") and path.suffix == ".json")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise SystemExit(f"usage-trend: cannot inspect daily history: {exc}") from exc
+
+    legacy = [path.name for path in paths if not path.name.startswith(DAILY_PREFIX)]
+    if legacy:
+        names = ", ".join(repr(name) for name in legacy)
+        raise SystemExit(f"usage-trend: incompatible legacy daily snapshots: {names}. "
+                         "A reviewed migration is required for America/Los_Angeles daily history.")
+
+    return {path.stem[len(DAILY_PREFIX):]: read_daily_snapshot(path) for path in paths}
+
+
+def merge_own(fresh, own_file, records):
+    merge_period_records(records, fresh, {})
+    snapshot = {"basis": DAILY_BASIS, "records": dict(sorted(records.items()))}
+    write_atomic(own_file, json.dumps(snapshot, indent=1))
 
 
 def git(*args, timeout=60):
@@ -467,14 +596,11 @@ def _day_bucket() -> dict:
     }
 
 
-def merged_history(machine=None):
+def merged_history(machine=None, snapshots=None):
+    if snapshots is None:
+        snapshots = daily_snapshots()
     merged = defaultdict(_day_bucket)
-    for f in sorted(HIST_DIR.glob("daily-v2-*.json")):
-        m = f.stem[len("daily-v2-"):]
-        try:
-            hist = json.loads(f.read_text())
-        except (OSError, ValueError):
-            continue
+    for m, hist in sorted(snapshots.items()):
         for day, r in hist.items():
             if r.get("rate_card") != RATE_CARD_VERSION:
                 continue
@@ -498,9 +624,8 @@ def merged_history(machine=None):
                 g["requests_not_rescanned"] = (g.get("requests_not_rescanned", 0) +
                                                _count(r, "requests_not_rescanned"))
     if machine:
-        # days this machine's earlier snapshots recorded and no transcript still covers
-        for day, count in unread_periods(read_records(HIST_DIR / f"daily-v2-{machine}.json"),
-                                         read_records(HIST_DIR / f"daily-{machine}.json")).items():
+        # Days recorded under an older rate card and still awaiting a rescan.
+        for day, count in unread_periods(snapshots.get(machine, {}), {}).items():
             g = merged[day]
             g["requests_not_rescanned"] = g.get("requests_not_rescanned", 0) + count
     return dict(sorted(merged.items()))
@@ -513,7 +638,6 @@ def merged_history(machine=None):
 # week, and splits main-thread from subagent spend ("subagents" in the path).
 # It never git-syncs and never writes the daily-*.json files.
 
-PT_ZONE = "America/Los_Angeles"
 WEEK_WD, WEEK_H, WEEK_MIN = 2, 15, 59  # Wednesday (Mon=0), 15:59
 CAP_EST = {"all": 1900.0, "fable": 940.0}  # 2026-08-06 calibration ESTIMATES, not published caps
 VAULT_WEEKS_MD = Path.home() / "Obsidian" / "no-it-all" / "briefs" / "usage-weeks.md"
@@ -521,7 +645,6 @@ VAULT_WEEKS_MD = Path.home() / "Obsidian" / "no-it-all" / "briefs" / "usage-week
 
 def meter_week_close(dt):
     """The Wed-15:59-PT boundary that closes dt's meter week, as YYYY-MM-DD."""
-    from zoneinfo import ZoneInfo
     loc = dt.astimezone(ZoneInfo(PT_ZONE))
     cand = (loc + timedelta(days=(WEEK_WD - loc.weekday()) % 7)).replace(
         hour=WEEK_H, minute=WEEK_MIN, second=0, microsecond=0)
@@ -785,18 +908,22 @@ def week_main():
 
 
 def main():
-    machine = machine_name()
-    HIST_DIR.mkdir(parents=True, exist_ok=True)
-    own_file = HIST_DIR / f"daily-v2-{machine}.json"
-
+    daily_snapshots()
     do_sync = "--no-sync" not in sys.argv and has_remote()
     if do_sync:
         sync_pull()
-    merge_own(scan(), own_file, HIST_DIR / f"daily-{machine}.json")
+        daily_snapshots()  # A pull can introduce an incompatible snapshot.
+
+    fresh = scan()
+    snapshots = daily_snapshots()
+    machine = machine_name()
+    HIST_DIR.mkdir(parents=True, exist_ok=True)
+    own_file = HIST_DIR / f"{DAILY_PREFIX}{machine}.json"
+    merge_own(fresh, own_file, snapshots.setdefault(machine, {}))
     if do_sync:
         sync_push(own_file, machine)
 
-    hist = merged_history(machine)
+    hist = merged_history(machine, snapshots)
     n_machines = len(set(m for r in hist.values() for m in r["machines"]))
     if "--json" in sys.argv:
         print(json.dumps({d: day_json(r) for d, r in hist.items()}, indent=1))
@@ -806,7 +933,7 @@ def main():
         rows = rows[-30:]
     unread_days = [d for d, r in hist.items() if is_unread(r)]   # whole history: they never have a row
     mach_col = "mach" if n_machines > 1 else ""
-    print(f"{'day':<12}{'cost$':>8}{'reqs':>7}{'sess':>6}{'cacheR%':>9}"
+    print(f"{'Pacific day':<12}{'cost$':>8}{'reqs':>7}{'sess':>6}{'cacheR%':>9}"
           f"{'ctx/req':>9}{'fable%':>8}{'opus%':>7}{'sonnet%':>8}"
           + (f"{mach_col:>6}" if mach_col else ""))
     marked_days = 0
@@ -843,10 +970,9 @@ def main():
                          (-_count(hist[d], "requests_not_rescanned"), d)) for d in unread_days]
         print_shortfall_lines(
             f"! = partial: {marked_days} of the {len(rows)} day(s) shown were read at under "
-            f"{PARTIAL_BELOW:.1%} of the responses an earlier snapshot recorded for that local day; "
-            f"{len(unread_days)} recorded day(s) in the whole history have nothing read. Either "
-            "transcripts were pruned, or the snapshot was taken in another timezone (days are "
-            "bucketed in this machine's local time).",
+            f"{PARTIAL_BELOW:.1%} of the responses an earlier snapshot recorded for that Pacific day; "
+            f"{len(unread_days)} recorded day(s) in the whole history have nothing read. "
+            "Some transcripts may have been pruned.",
             [("partial days shown:",
               [(d, coverage_text(c), (c["read_pct"], d)) for d, c in
                ((d, period_coverage(r)) for d, r in rows) if c["partial"]], None),
