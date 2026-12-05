@@ -179,6 +179,35 @@ ${FENCE}
 $SAME"
 run "an && chain that copies the caller first fails" 1 "$R" "in copy command 2, not before copy command 1"
 
+# Simple prefixes, clustered target-directory flags, and the long spelling.
+R=$(tree); tpl "$R" "${FENCE}bash
+sudo cp -pvt \$HOME/.claude/scripts/ assets/scripts/usage_accounting.py
+command cp --target-directory=\${HOME}/.claude/usage-history assets/scripts/usage_accounting.py
+cp -pt\"\${HOME}/.claude/scripts\" assets/scripts/usage-row.py
+cp -v -- assets/scripts/usage-trend.py ~/.claude/usage-history/
+${FENCE}
+$SAME"
+run "simple prefixes, clustered -t and long target-directory are parsed" 0 "$R" \
+  "reaches ~/.claude/scripts/, ~/.claude/usage-history/ before"
+
+# A package-relative import does not resolve the standalone engine.
+R=$(tree)
+printf 'from .usage_accounting import RATES\n' > "$R/assets/scripts/usage-relative.py"
+tpl "$R" "${FENCE}bash
+cp assets/scripts/usage-relative.py ~/.claude/scripts/
+cp assets/scripts/usage_accounting.py ~/.claude/scripts/
+cp assets/scripts/usage-row.py ~/.claude/scripts/
+${FENCE}
+$SAME"
+run "a relative-only import does not make a caller" 0 "$R" "2 importer(s)"
+
+# A generic source variable never gives the scanner an assets/scripts path.
+R=$(tree); tpl "$R" "${FENCE}bash
+cp \"\$SCRIPTS/usage-row.py\" ~/.claude/scripts/
+${FENCE}
+$GOOD"
+run "a generic source variable is ignored when it does not spell assets/scripts" 0 "$R" "OK:"
+
 # An engine copy to a directory no caller uses is irrelevant to the order.
 R=$(tree); tpl "$R" "${FENCE}bash
 cp assets/scripts/usage_accounting.py ~/.claude/scripts/
@@ -195,6 +224,31 @@ cp assets/scripts/usage_accounting.py ~/.claude/scripts/
 ${FENCE}
 $SAME"
 run "a glob copy of assets/scripts cannot be checked" 2 "$R" "is not plain sources and one destination"
+
+# Keep a fully valid bootstrap in these fixtures so a silent skip would pass.
+for copy in \
+  'cp -pZ assets/scripts/usage-row.py ~/.claude/scripts/' \
+  'cp --suffix .bak assets/scripts/usage-row.py ~/.claude/scripts/' \
+  'cp -r assets/scripts ~/.claude/scripts/' \
+  'cp -R assets/scripts ~/.claude/scripts/' \
+  'cp -av assets/scripts ~/.claude/scripts/' \
+  'cp assets/scripts/usage-row.py ~/.claude/scripts/ -pt' \
+  'cp --target-directory= assets/scripts/usage-row.py' \
+  'cp -t ~/.claude/scripts/ --target-directory=~/backup assets/scripts/usage-row.py' \
+  'cp "$REGISTRY/assets/scripts/usage-row.py" ~/.claude/scripts/' \
+  'sudo -u other cp assets/scripts/usage-row.py ~/.claude/scripts/' \
+  'ENV=value cp assets/scripts/usage-row.py ~/.claude/scripts/' \
+  'env cp assets/scripts/usage-row.py ~/.claude/scripts/' \
+  'time cp assets/scripts/usage-row.py ~/.claude/scripts/' \
+  'install assets/scripts/usage-row.py ~/.claude/scripts/' \
+  'cp "assets/scripts/usage-row.py ~/.claude/scripts/'
+do
+  R=$(tree); tpl "$R" "$GOOD
+${FENCE}bash
+$copy
+${FENCE}"
+  run "rejects $copy" 2 "$R" "is not plain sources and one destination" "$copy"
+done
 
 R=$(tree)
 run "a missing template cannot be checked" 2 "$R" "cannot check" "unreadable"

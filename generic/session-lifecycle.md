@@ -19,6 +19,21 @@ Run these in order; each step re-derives state rather than trusting memory:
 
 1. **Conventions** — read `CLAUDE.md` (project root). If the repo has none, note it and continue.
 2. **Working tree** — `git status && git log --oneline -5`. Name anything dirty; never assume a clean tree. Record the branch you will work on as `SESSION_BRANCH` — this is the session's *claim*, and every write from here on is checked against it (see "During the session"). On resume, changes that match this run's recorded checkpoint may be recovered as its unfinished work after verifying ownership. Treat other dirty files as belonging to another session: report them, leave them alone, and never stage them. Re-claim it whenever you deliberately switch branches — creating the feature branch you will write to is a legitimate switch, and a SESSION_BRANCH still pinned to `main` would make every later write assertion fail on correct work. The assertion exists to catch a branch that moved under you, not one you moved on purpose.
+   **Check the write boundary before implementation.** Compare the host's declared sandbox
+   with the paths the next operation needs: working files and Git metadata can have different
+   access. Owner-write filesystem modes do not establish sandbox permission. If Git metadata
+   is protected, prefer the host's supported managed-worktree workflow when available; use
+   its returned workspace explicitly. Request supported scoped workspace permission or command
+   approval for the needed operation when existing task authority covers it. Apply the same
+   diagnosis when a read-only check needs a fetch that writes `FETCH_HEAD`.
+
+   A filesystem denial is evidence to diagnose, not approval to change permissions or clone
+   around the restriction. Retry only through a supported permission route after authorization
+   and access are established. An approval-review rejection or explicit owner hold stays
+   binding; never switch routes to evade it. If no permitted route exists, report the exact
+   operation, protected path and missing prerequisite, and continue independent source-only
+   work that is already permitted.
+
 3. **Open PRs, split by author** — the split matters so external contributions aren't lost before autonomous work starts:
    ```bash
    gh pr list --state open --author "@me"

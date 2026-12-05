@@ -21,13 +21,16 @@ Importers are found structurally: any `import usage_accounting` or
 (parsed with `ast`, so indented and comma-listed imports count and docstrings
 do not), test files excluded. A new caller is covered the day it lands.
 
-Limits: this reads `cp` commands inside code fences, in document order, with
-backslash continuations joined and `&&`/`;`/`||` split. It does not run them,
-follow `cd`, or resolve shell variables beyond spelling `$HOME`/`${HOME}` as
-`~`. A `cp` that names assets/scripts but cannot be read as plain sources and
-one destination (a glob, an unparseable quote) makes the check exit 2 rather
-than guess. Rule 3 is a text-presence test, so a sentence that negates it
-still passes (the inversion class of #226).
+Limits: this reads fenced `cp` commands, including simple `sudo` and `command`
+prefixes, in document order, with backslash continuations joined and
+`&&`/`;`/`||` split. It does not run commands, follow `cd`, or resolve shell
+variables beyond spelling `$HOME`/`${HOME}` as `~`. A command part that names
+`assets/scripts` must be a parseable `cp` with plain sources, one destination
+and supported options. Unknown flags and directory copies make the check exit
+2. A variable source that spells `assets/scripts` also exits 2. A source such
+as `$SCRIPTS/usage-row.py` does not spell `assets/scripts`, so it is ignored.
+Rule 3 is a text-presence test, so a sentence that negates it still passes
+(the inversion class of #226).
 
 Usage: check-bootstrap-order.py [--root DIR]
 Exit:  0 the block copies the engine first, everywhere a caller goes
@@ -46,6 +49,8 @@ from pathlib import Path
 ENGINE = "usage_accounting.py"
 TEMPLATE = "generic/session-lifecycle.md"
 ENGINE_MOD = "usage_accounting"
+CP_SHORT_FLAGS = "finpv"
+CP_LONG_FLAGS = {"--force", "--interactive", "--no-clobber", "--verbose"}
 SAME_VERSION = re.compile(
     r"usage_accounting\.py`?[\s\S]{0,160}?\bsame\s+(?:file\s+)?version"
     r"|\bsame\s+(?:file\s+)?version[\s\S]{0,160}?usage_accounting\.py"
@@ -96,42 +101,73 @@ def fenced_commands(text):
     return out
 
 
-def cp_commands(lines):
-    """(sources, destination) for each `cp` command, one per `;`/`&&`/`||` part.
+def cp_operands(tokens):
+    """Read sources and one destination from the supported subset of cp flags."""
+    destination, sources = None, []
+    options = True
+    args = iter(tokens)
+    for arg in args:
+        if not options or arg == "-" or not arg.startswith("-"):
+            sources.append(arg)
+            continue
+        if arg == "--":
+            options = False
+            continue
+        if arg in CP_LONG_FLAGS:
+            continue
 
-    Raises Unparseable for a `cp` that names assets/scripts but is not plain
-    sources and one destination, so the caller fails closed instead of guessing.
-    """
+        if arg.startswith("--"):
+            option, attached, target = arg.partition("=")
+            if option != "--target-directory":
+                raise Unparseable
+        else:
+            # -t takes the rest of its cluster, or the next token, as its argument.
+            flags, target_flag, target = arg[1:].partition("t")
+            if any(flag not in CP_SHORT_FLAGS for flag in flags):
+                raise Unparseable
+            if not target_flag:
+                continue
+            attached = bool(target)
+        if not attached:
+            target = next(args, "")
+            if target.startswith("-"):
+                raise Unparseable
+        if not target or destination is not None:
+            raise Unparseable
+        destination = target
+
+    if destination is None and len(sources) >= 2:
+        destination = sources.pop()
+    if not destination or not sources or any(not a or any(c in a for c in "*?[$") for a in sources):
+        raise Unparseable
+    return sources, destination
+
+
+def cp_commands(lines):
+    """(sources, destination) for each `cp` command, one per `;`/`&&`/`||` part."""
     out = []
     for line in lines:
         for part in re.split(r"&&|;|\|\|", line):
             try:
                 toks = shlex.split(part, comments=True)
             except ValueError:
-                if re.search(r"\bcp\b", part) and "assets/scripts" in part:
-                    raise Unparseable(part.strip())
+                if "assets/scripts" in part:
+                    raise Unparseable(part.strip()) from None
                 continue
+            relevant = any("assets/scripts" in token for token in toks)
             while toks and toks[0] in ("sudo", "command"):
                 toks = toks[1:]
             if not toks or toks[0] != "cp":
-                continue
-            dest, args, it = None, [], iter(toks[1:])
-            for t in it:
-                if t in ("-t", "--target-directory"):
-                    dest = next(it, None)
-                elif t.startswith("--target-directory="):
-                    dest = t.split("=", 1)[1]
-                elif t.startswith("-"):
-                    continue
-                else:
-                    args.append(t)
-            if dest is None and len(args) >= 2:
-                dest, args = args[-1], args[:-1]
-            if dest is None or not args or any(c in a for a in args for c in "*?[$"):
-                if "assets/scripts" in part:
+                if relevant:
                     raise Unparseable(part.strip())
                 continue
-            out.append(([Path(a).name for a in args], norm_dest(dest)))
+            try:
+                sources, destination = cp_operands(toks[1:])
+            except Unparseable:
+                if relevant:
+                    raise Unparseable(part.strip()) from None
+                continue
+            out.append(([Path(source).name for source in sources], norm_dest(destination)))
     return out
 
 
@@ -166,7 +202,7 @@ def main():
     try:
         cmds = cp_commands(fenced_commands(text))
     except Unparseable as e:
-        print(f"cannot check: a fenced `cp` in {TEMPLATE} names assets/scripts but is not "
+        print(f"cannot check: a fenced command in {TEMPLATE} names assets/scripts but is not "
               f"plain sources and one destination: {e}")
         return 2
     first_caller = next((i for i, (srcs, _) in enumerate(cmds) if importers & set(srcs)), None)
