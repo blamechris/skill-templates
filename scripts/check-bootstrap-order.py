@@ -21,13 +21,25 @@ Importers are found structurally: any `import usage_accounting` or
 (parsed with `ast`, so indented and comma-listed imports count and docstrings
 do not), test files excluded. A new caller is covered the day it lands.
 
-Limits: this reads `cp` commands inside code fences, in document order, with
-backslash continuations joined and `&&`/`;`/`||` split. It does not run them,
-follow `cd`, or resolve shell variables beyond spelling `$HOME`/`${HOME}` as
-`~`. A `cp` that names assets/scripts but cannot be read as plain sources and
-one destination (a glob, an unparseable quote) makes the check exit 2 rather
-than guess. Rule 3 is a text-presence test, so a sentence that negates it
-still passes (the inversion class of #226).
+Limits: this reads fenced `cp` commands, including simple `sudo` and `command`
+prefixes, in document order, with backslash continuations joined and
+`&&`/`;`/`||` split. A relevant logical line that cannot be split into
+parseable shell words exits 2, including ambiguous quoted separators.
+The check does not run commands, follow `cd`, or resolve shell
+variables beyond spelling `$HOME`/`${HOME}` as `~`. A command part that names
+`assets/scripts` must be a parseable `cp` with plain sources, one destination
+and supported options. Unknown flags, conditional copies and directory copies
+make the check exit 2. Relevant lines with redirects, leftover control
+operators, command substitutions, inline `#`, single quotes or backslashes
+after line continuation also exit 2. An unquoted, standalone `~` destination
+is supported. Attached option values can use an explicit path or an intact
+`$HOME`/`${HOME}` expansion, including in double quotes. Other dollar syntax
+and quotes adjoining `~` are unsupported. Paths with glob or brace expansions
+exit 2, as do variable sources and destination variables outside the supported
+home prefix. A source such as `$SCRIPTS/usage-row.py` does not spell
+`assets/scripts`, so it is ignored.
+Rule 3 is a text-presence test, so a sentence that negates it still passes
+(the inversion class of #226).
 
 Usage: check-bootstrap-order.py [--root DIR]
 Exit:  0 the block copies the engine first, everywhere a caller goes
@@ -46,6 +58,13 @@ from pathlib import Path
 ENGINE = "usage_accounting.py"
 TEMPLATE = "generic/session-lifecycle.md"
 ENGINE_MOD = "usage_accounting"
+CP_SHORT_FLAGS = "fpv"
+CP_LONG_FLAGS = {"--force", "--verbose"}
+# Check the raw spelling before shlex removes quotes and escapes.
+UNSUPPORTED_SHELL = re.compile(
+    r"""[#<>|&()`'\\]|"~|~"|\$(?!\{HOME\}|HOME(?![A-Za-z0-9_]))"""
+)
+UNRESOLVED_PATH = re.compile(r"[*?\[${}]")
 SAME_VERSION = re.compile(
     r"usage_accounting\.py`?[\s\S]{0,160}?\bsame\s+(?:file\s+)?version"
     r"|\bsame\s+(?:file\s+)?version[\s\S]{0,160}?usage_accounting\.py"
@@ -75,63 +94,127 @@ def norm_dest(d):
 
 def fenced_commands(text):
     """Logical shell lines inside ``` fences, continuations joined, in order."""
-    out, in_fence, buf = [], False, ""
-    for ln in text.splitlines():
-        if ln.lstrip().startswith("```"):
+    out, in_fence, pending = [], False, None
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
             in_fence = not in_fence
-            if buf:
-                out.append(buf)
-                buf = ""
+            if pending is not None:
+                # Preserve a dangling escape for the command parser to reject.
+                out.append(pending + "\\")
+                pending = None
             continue
         if not in_fence:
             continue
-        stripped = ln.rstrip()
-        if stripped.endswith("\\"):
-            buf += stripped[:-1] + " "
+        logical_line = (pending or "") + line
+        if logical_line.lstrip().startswith("#"):
+            pending = None
             continue
-        out.append(buf + stripped)
-        buf = ""
-    if buf:
-        out.append(buf)
+        trailing_escapes = len(line) - len(line.rstrip("\\"))
+        if trailing_escapes % 2:
+            pending = logical_line[:-1]
+            continue
+        out.append(logical_line)
+        pending = None
+    if pending is not None:
+        out.append(pending + "\\")
     return out
 
 
-def cp_commands(lines):
-    """(sources, destination) for each `cp` command, one per `;`/`&&`/`||` part.
+def cp_operands(tokens):
+    """Read sources and one destination from the supported subset of cp flags."""
+    destination, sources = None, []
+    options = True
+    args = iter(tokens)
+    for arg in args:
+        if not options or arg == "-" or not arg.startswith("-"):
+            sources.append(arg)
+            continue
+        if arg == "--":
+            options = False
+            continue
+        if arg in CP_LONG_FLAGS:
+            continue
 
-    Raises Unparseable for a `cp` that names assets/scripts but is not plain
-    sources and one destination, so the caller fails closed instead of guessing.
-    """
+        if arg.startswith("--"):
+            option, attached, target = arg.partition("=")
+            if option != "--target-directory":
+                raise Unparseable
+        else:
+            # -t takes the rest of its cluster, or the next token, as its argument.
+            flags, target_flag, target = arg[1:].partition("t")
+            if any(flag not in CP_SHORT_FLAGS for flag in flags):
+                raise Unparseable
+            if not target_flag:
+                continue
+            attached = bool(target)
+        if attached and target.startswith("~"):
+            raise Unparseable
+        if not attached:
+            target = next(args, "")
+            if target.startswith("-"):
+                raise Unparseable
+        if not target or destination is not None:
+            raise Unparseable
+        destination = target
+
+    if destination is None and len(sources) >= 2:
+        destination = sources.pop()
+    if not destination or not sources:
+        raise Unparseable
+    destination = norm_dest(destination)
+    if UNRESOLVED_PATH.search(destination) or any(
+        not source or UNRESOLVED_PATH.search(source) for source in sources
+    ):
+        raise Unparseable
+    return sources, destination
+
+
+def mentions_scripts(line):
+    """Detect the path in raw text or in complete tokens before a lexer error."""
+    if "assets/scripts" in line:
+        return True
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return any("assets/scripts" in token for token in lexer)
+    except ValueError:
+        return False
+
+
+def cp_commands(lines):
+    """(sources, destination) for each `cp` command, one per `;`/`&&`/`||` part."""
     out = []
     for line in lines:
-        for part in re.split(r"&&|;|\|\|", line):
-            try:
-                toks = shlex.split(part, comments=True)
-            except ValueError:
-                if re.search(r"\bcp\b", part) and "assets/scripts" in part:
-                    raise Unparseable(part.strip())
-                continue
+        if line.lstrip().startswith("#"):
+            continue
+        parts = re.split(r"&&|;|\|\|", line)
+        try:
+            commands = [shlex.split(part) for part in parts]
+        except ValueError:
+            unsupported = True
+        else:
+            unsupported = any(UNSUPPORTED_SHELL.search(part) for part in parts)
+        if unsupported:
+            # An operator or a quote can change adjacent parts of this line.
+            if mentions_scripts(line):
+                raise Unparseable(line.strip())
+            continue
+        for part, toks in zip(parts, commands):
+            relevant = "assets/scripts" in part or any("assets/scripts" in token for token in toks)
             while toks and toks[0] in ("sudo", "command"):
                 toks = toks[1:]
             if not toks or toks[0] != "cp":
-                continue
-            dest, args, it = None, [], iter(toks[1:])
-            for t in it:
-                if t in ("-t", "--target-directory"):
-                    dest = next(it, None)
-                elif t.startswith("--target-directory="):
-                    dest = t.split("=", 1)[1]
-                elif t.startswith("-"):
-                    continue
-                else:
-                    args.append(t)
-            if dest is None and len(args) >= 2:
-                dest, args = args[-1], args[:-1]
-            if dest is None or not args or any(c in a for a in args for c in "*?[$"):
-                if "assets/scripts" in part:
+                if relevant:
                     raise Unparseable(part.strip())
                 continue
-            out.append(([Path(a).name for a in args], norm_dest(dest)))
+            try:
+                sources, destination = cp_operands(toks[1:])
+            except Unparseable:
+                if relevant:
+                    raise Unparseable(part.strip()) from None
+                continue
+            out.append(([Path(source).name for source in sources], destination))
     return out
 
 
@@ -166,7 +249,7 @@ def main():
     try:
         cmds = cp_commands(fenced_commands(text))
     except Unparseable as e:
-        print(f"cannot check: a fenced `cp` in {TEMPLATE} names assets/scripts but is not "
+        print(f"cannot check: a fenced command in {TEMPLATE} names assets/scripts but is not "
               f"plain sources and one destination: {e}")
         return 2
     first_caller = next((i for i, (srcs, _) in enumerate(cmds) if importers & set(srcs)), None)
