@@ -18,12 +18,14 @@ This skill is a **bundle head**: it does not re-implement the components, it dri
 Run these in order; each step re-derives state rather than trusting memory:
 
 1. **Conventions** — read `CLAUDE.md` (project root). If the repo has none, note it and continue.
-2. **Working tree** — `git status && git log --oneline -5`. Name anything dirty; never assume a clean tree. Record the branch you will work on as `SESSION_BRANCH` — this is the session's *claim*, and every write from here on is checked against it (see "During the session"). On resume, changes that match this run's recorded checkpoint may be recovered as its unfinished work after verifying ownership. Treat other dirty files as belonging to another session: report them, leave them alone, and never stage them. Re-claim it whenever you deliberately switch branches — creating the feature branch you will write to is a legitimate switch, and a SESSION_BRANCH still pinned to `main` would make every later write assertion fail on correct work. The assertion exists to catch a branch that moved under you, not one you moved on purpose.
+2. **Working tree** — `git --no-optional-locks status && git log --oneline -5`. Name anything dirty; never assume a clean tree. Record the branch you will work on as `SESSION_BRANCH` — this is the session's *claim*, and every write from here on is checked against it (see "During the session"). On resume, changes that match this run's recorded checkpoint may be recovered as its unfinished work after verifying ownership. Treat other dirty files as belonging to another session: report them, leave them alone, and never stage them. Re-claim it whenever you deliberately switch branches — creating the feature branch you will write to is a legitimate switch, and a SESSION_BRANCH still pinned to `main` would make every later write assertion fail on correct work. The assertion exists to catch a branch that moved under you, not one you moved on purpose.
    **Check the write boundary before implementation.** On resume, this is diagnosis only
    until the seed/ledger and applicable holds are reconciled in steps 6–8; defer worktree
    creation, drift repairs, installations, metadata fetches and approval requests for mutations
    until then. Use existing tools and files directly for those initial reads; do not install
    missing diagnostic helpers or invoke components with refresh/report side effects.
+   Disable optional Git index refreshes in initial diagnostics with `--no-optional-locks`;
+   read existing helper guidance as text instead of invoking wrappers during reconciliation.
    Compare the host's declared sandbox
    with the paths the next operation needs: working files and Git metadata can have different
    access. Owner-write filesystem modes do not establish sandbox permission. If Git metadata
@@ -83,8 +85,8 @@ Run these in order; each step re-derives state rather than trusting memory:
    This also works for an explicitly selected archive. It checks the same filled-content
    contract as writing, and prints `content valid (NOT canonical proof):`; it never prints
    `seed:` or proves the prior session is this session. A hollow legacy seed is context to
-   reconstruct from available records or an already-installed read-only `/catchup`, not an
-   executable work order. Do not bootstrap a missing reconstruction helper before applicable
+   reconstruct from available records or by reading existing `/catchup` guidance as text, not
+   invoking its commands or treating the seed as an executable work order. Do not bootstrap a missing reconstruction helper before applicable
    authority and holds are established. Do not invent missing
    state or treat that refusal as permission to abandon already authorized work.
    Read `Today's task` and state it as the selected work package with its observable
