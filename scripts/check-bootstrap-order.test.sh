@@ -242,6 +242,17 @@ ${FENCE}
 $GOOD"
 run "a full-line comment cannot hide the next copy" 1 "$R" "a caller is copied to ~/stray/"
 
+for prefix in "" '  '; do
+  R=$(tree); tpl "$R" "${FENCE}bash
+$prefix$BACKSLASH
+# A comment can start after a continuation with no command text $BACKSLASH
+cp assets/scripts/usage-row.py ~/stray/
+${FENCE}
+$GOOD"
+  run "a comment after a continuation with ${#prefix} spaces cannot hide the next copy" 1 "$R" \
+    "a caller is copied to ~/stray/"
+done
+
 # An escaped backslash or a backslash followed by space is not a continuation.
 for suffix in "$BACKSLASH$BACKSLASH" "$BACKSLASH "; do
   R=$(tree); tpl "$R" "$GOOD
@@ -252,16 +263,18 @@ ${FENCE}"
     "is not plain sources and one destination"
 done
 
-# Leave a dangling continuation at the Markdown fence and at the file end.
+# Leave a dangling continuation after a plain or quoted path at both boundaries.
 for end in fence EOF; do
-  R=$(tree); tpl "$R" "$GOOD
+  for source in 'assets/scripts/usage-row.py' '"assets"/scripts/usage-row.py'; do
+    R=$(tree); tpl "$R" "$GOOD
 ${FENCE}bash
-cp assets/scripts/usage-row.py ~/stray/ $BACKSLASH"
-  if [ "$end" = fence ]; then
-    printf '%s\n' "$FENCE" >> "$R/generic/session-lifecycle.md"
-  fi
-  run "rejects a dangling continuation at $end" 2 "$R" \
-    "is not plain sources and one destination"
+cp $source ~/stray/ $BACKSLASH"
+    if [ "$end" = fence ]; then
+      printf '%s\n' "$FENCE" >> "$R/generic/session-lifecycle.md"
+    fi
+    run "rejects a dangling continuation at $end after $source" 2 "$R" \
+      "is not plain sources and one destination"
+  done
 done
 
 # Separators inside a quoted string cannot deliver the engine.

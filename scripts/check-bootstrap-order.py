@@ -103,9 +103,12 @@ def fenced_commands(text):
                 out.append(pending + "\\")
                 pending = None
             continue
-        if not in_fence or (pending is None and line.lstrip().startswith("#")):
+        if not in_fence:
             continue
         logical_line = (pending or "") + line
+        if logical_line.lstrip().startswith("#"):
+            pending = None
+            continue
         trailing_escapes = len(line) - len(line.rstrip("\\"))
         if trailing_escapes % 2:
             pending = logical_line[:-1]
@@ -166,6 +169,19 @@ def cp_operands(tokens):
     return sources, destination
 
 
+def mentions_scripts(line):
+    """Detect the path in raw text or in complete tokens before a lexer error."""
+    if "assets/scripts" in line:
+        return True
+    lexer = shlex.shlex(line, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return any("assets/scripts" in token for token in lexer)
+    except ValueError:
+        return False
+
+
 def cp_commands(lines):
     """(sources, destination) for each `cp` command, one per `;`/`&&`/`||` part."""
     out = []
@@ -181,13 +197,7 @@ def cp_commands(lines):
             unsupported = any(UNSUPPORTED_SHELL.search(part) for part in parts)
         if unsupported:
             # An operator or a quote can change adjacent parts of this line.
-            if "assets/scripts" in line:
-                raise Unparseable(line.strip())
-            try:
-                tokens = shlex.split(line)
-            except ValueError:
-                continue
-            if any("assets/scripts" in token for token in tokens):
+            if mentions_scripts(line):
                 raise Unparseable(line.strip())
             continue
         for part, toks in zip(parts, commands):
