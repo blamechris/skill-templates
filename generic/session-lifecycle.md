@@ -19,7 +19,9 @@ Run these in order; each step re-derives state rather than trusting memory:
 
 1. **Conventions** — read `CLAUDE.md` (project root). If the repo has none, note it and continue.
 2. **Working tree** — `git status && git log --oneline -5`. Name anything dirty; never assume a clean tree. Record the branch you will work on as `SESSION_BRANCH` — this is the session's *claim*, and every write from here on is checked against it (see "During the session"). On resume, changes that match this run's recorded checkpoint may be recovered as its unfinished work after verifying ownership. Treat other dirty files as belonging to another session: report them, leave them alone, and never stage them. Re-claim it whenever you deliberately switch branches — creating the feature branch you will write to is a legitimate switch, and a SESSION_BRANCH still pinned to `main` would make every later write assertion fail on correct work. The assertion exists to catch a branch that moved under you, not one you moved on purpose.
-   **Check the write boundary before implementation.** Compare the host's declared sandbox
+   **Check the write boundary before implementation.** On resume, this is diagnosis only
+   until the seed/ledger and applicable holds are reconciled in steps 6–8; defer worktree
+   creation and approval requests for mutations until then. Compare the host's declared sandbox
    with the paths the next operation needs: working files and Git metadata can have different
    access. Owner-write filesystem modes do not establish sandbox permission. If Git metadata
    is protected, prefer the host's supported managed-worktree workflow when available; use

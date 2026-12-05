@@ -181,6 +181,7 @@ run "an && chain that copies the caller first fails" 1 "$R" "in copy command 2, 
 
 # Simple prefixes, clustered target-directory flags, and the long spelling.
 R=$(tree); tpl "$R" "${FENCE}bash
+# Ignore full-line comments, including cp -Z#tag assets/scripts/usage-row.py.
 sudo cp -pvt \$HOME/.claude/scripts/ assets/scripts/usage_accounting.py
 command cp --target-directory=\${HOME}/.claude/usage-history assets/scripts/usage_accounting.py
 cp -pt\"\${HOME}/.claude/scripts\" assets/scripts/usage-row.py
@@ -227,6 +228,17 @@ run "a glob copy of assets/scripts cannot be checked" 2 "$R" "is not plain sourc
 
 # Keep a fully valid bootstrap in these fixtures so a silent skip would pass.
 for copy in \
+  'cp assets/scripts/usage-row.py ~/backup/{first,second}/' \
+  'cp assets/scripts/usage-row.py ~/backup/$HOME/scripts/' \
+  'cp -t ~/backup/script? assets/scripts/usage-row.py' \
+  'cp -pt$HOME/.claude/scripts/* assets/scripts/usage-row.py' \
+  'cp --target-directory=/tmp/{first,second}/ assets/scripts/usage-row.py' \
+  'cp -Z#tag assets/scripts/usage-row.py ~/.claude/scripts/' \
+  'echo note # comment ; cp assets/scripts/usage-row.py ~/.claude/scripts/' \
+  'cp assets/scripts/{usage-row.py,usage_accounting.py} ~/stray/' \
+  'cp assets/scripts/usage-row.py ~/.claude/scripts/ | cat' \
+  'cp assets/scripts/usage-row.py ~/.claude/scripts/ &' \
+  'cp assets/scripts/usage-row.py `printf dir`' \
   'cp -pZ assets/scripts/usage-row.py ~/.claude/scripts/' \
   'cp --suffix .bak assets/scripts/usage-row.py ~/.claude/scripts/' \
   'cp -r assets/scripts ~/.claude/scripts/' \
@@ -248,6 +260,56 @@ ${FENCE}bash
 $copy
 ${FENCE}"
   run "rejects $copy" 2 "$R" "is not plain sources and one destination" "$copy"
+done
+
+# Redirection does not make two distinct destination directories the same.
+for redirect in '>/dev/null' '> /dev/null'; do
+  R=$(tree); tpl "$R" "${FENCE}bash
+cp assets/scripts/usage_accounting.py ~/engine-dir/ $redirect
+cp assets/scripts/usage-row.py ~/caller-dir/ $redirect
+${FENCE}
+$SAME"
+  run "rejects redirection $redirect" 2 "$R" "is not plain sources and one destination" "$redirect"
+done
+
+# Tilde in an attached option value is not a dependable home-directory spelling.
+for option in '-pvt~/.claude/scripts/' '--target-directory=~/.claude/scripts/'; do
+  R=$(tree); tpl "$R" "${FENCE}bash
+cp $option assets/scripts/usage_accounting.py
+cp assets/scripts/usage-row.py ~/.claude/scripts/
+${FENCE}
+$SAME"
+  run "rejects attached tilde in $option" 2 "$R" "is not plain sources and one destination" "$option"
+done
+
+# A literal path can look like the caller's home directory after quote stripping.
+for copy in \
+  "cp -pt'\$HOME/.claude/scripts/' assets/scripts/usage_accounting.py" \
+  'cp -pt\$HOME/.claude/scripts/ assets/scripts/usage_accounting.py' \
+  'cp -pt"~/.claude/scripts/" assets/scripts/usage_accounting.py' \
+  'cp -pt"$""HOME/.claude/scripts/" assets/scripts/usage_accounting.py' \
+  'cp -pt"$HOME_OTHER/.claude/scripts/" assets/scripts/usage_accounting.py' \
+  'cp assets/scripts/usage_accounting.py "~/.claude/scripts/"' \
+  'cp assets/scripts/usage_accounting.py ""~/.claude/scripts/' \
+  'cp assets/scripts/usage_accounting.py ~"/.claude/scripts/"'
+do
+  R=$(tree); tpl "$R" "${FENCE}bash
+$copy
+cp assets/scripts/usage-row.py ~/.claude/scripts/
+${FENCE}
+$SAME"
+  run "rejects literal or unresolved home spelling in $copy" 2 "$R" \
+    "is not plain sources and one destination" "$copy"
+done
+
+# Interactive and no-clobber copies can leave the existing engine in place.
+for option in '-i' '-n' '--interactive' '--no-clobber'; do
+  R=$(tree); tpl "$R" "${FENCE}bash
+cp $option assets/scripts/usage_accounting.py ~/.claude/scripts/
+cp assets/scripts/usage-row.py ~/.claude/scripts/
+${FENCE}
+$SAME"
+  run "rejects conditional flag $option" 2 "$R" "is not plain sources and one destination" "$option"
 done
 
 R=$(tree)

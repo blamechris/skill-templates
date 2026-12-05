@@ -26,9 +26,16 @@ prefixes, in document order, with backslash continuations joined and
 `&&`/`;`/`||` split. It does not run commands, follow `cd`, or resolve shell
 variables beyond spelling `$HOME`/`${HOME}` as `~`. A command part that names
 `assets/scripts` must be a parseable `cp` with plain sources, one destination
-and supported options. Unknown flags and directory copies make the check exit
-2. A variable source that spells `assets/scripts` also exits 2. A source such
-as `$SCRIPTS/usage-row.py` does not spell `assets/scripts`, so it is ignored.
+and supported options. Unknown flags, conditional copies and directory copies
+make the check exit 2. Relevant lines with redirects, leftover control
+operators, command substitutions, inline `#`, single quotes or backslashes
+after line continuation also exit 2. An unquoted, standalone `~` destination
+is supported. Attached option values can use an explicit path or an intact
+`$HOME`/`${HOME}` expansion, including in double quotes. Other dollar syntax
+and quotes adjoining `~` are unsupported. Paths with glob or brace expansions
+exit 2, as do variable sources and destination variables outside the supported
+home prefix. A source such as `$SCRIPTS/usage-row.py` does not spell
+`assets/scripts`, so it is ignored.
 Rule 3 is a text-presence test, so a sentence that negates it still passes
 (the inversion class of #226).
 
@@ -49,8 +56,13 @@ from pathlib import Path
 ENGINE = "usage_accounting.py"
 TEMPLATE = "generic/session-lifecycle.md"
 ENGINE_MOD = "usage_accounting"
-CP_SHORT_FLAGS = "finpv"
-CP_LONG_FLAGS = {"--force", "--interactive", "--no-clobber", "--verbose"}
+CP_SHORT_FLAGS = "fpv"
+CP_LONG_FLAGS = {"--force", "--verbose"}
+# Check the raw spelling before shlex removes quotes and escapes.
+UNSUPPORTED_SHELL = re.compile(
+    r"""[#<>|&()`'\\]|"~|~"|\$(?!\{HOME\}|HOME(?![A-Za-z0-9_]))"""
+)
+UNRESOLVED_PATH = re.compile(r"[*?\[${}]")
 SAME_VERSION = re.compile(
     r"usage_accounting\.py`?[\s\S]{0,160}?\bsame\s+(?:file\s+)?version"
     r"|\bsame\s+(?:file\s+)?version[\s\S]{0,160}?usage_accounting\.py"
@@ -128,6 +140,8 @@ def cp_operands(tokens):
             if not target_flag:
                 continue
             attached = bool(target)
+        if attached and target.startswith("~"):
+            raise Unparseable
         if not attached:
             target = next(args, "")
             if target.startswith("-"):
@@ -138,7 +152,12 @@ def cp_operands(tokens):
 
     if destination is None and len(sources) >= 2:
         destination = sources.pop()
-    if not destination or not sources or any(not a or any(c in a for c in "*?[$") for a in sources):
+    if not destination or not sources:
+        raise Unparseable
+    destination = norm_dest(destination)
+    if UNRESOLVED_PATH.search(destination) or any(
+        not source or UNRESOLVED_PATH.search(source) for source in sources
+    ):
         raise Unparseable
     return sources, destination
 
@@ -147,14 +166,23 @@ def cp_commands(lines):
     """(sources, destination) for each `cp` command, one per `;`/`&&`/`||` part."""
     out = []
     for line in lines:
-        for part in re.split(r"&&|;|\|\|", line):
+        if line.lstrip().startswith("#"):
+            continue
+        parts = re.split(r"&&|;|\|\|", line)
+        # An unsupported construct can change adjacent parts of this line.
+        unsupported = any(UNSUPPORTED_SHELL.search(part) for part in parts)
+        for part in parts:
             try:
-                toks = shlex.split(part, comments=True)
+                toks = shlex.split(part)
             except ValueError:
                 if "assets/scripts" in part:
                     raise Unparseable(part.strip()) from None
                 continue
-            relevant = any("assets/scripts" in token for token in toks)
+            relevant = "assets/scripts" in part or any("assets/scripts" in token for token in toks)
+            if unsupported:
+                if relevant:
+                    raise Unparseable(line.strip())
+                continue
             while toks and toks[0] in ("sudo", "command"):
                 toks = toks[1:]
             if not toks or toks[0] != "cp":
@@ -167,7 +195,7 @@ def cp_commands(lines):
                 if relevant:
                     raise Unparseable(part.strip()) from None
                 continue
-            out.append(([Path(source).name for source in sources], norm_dest(destination)))
+            out.append(([Path(source).name for source in sources], destination))
     return out
 
 
