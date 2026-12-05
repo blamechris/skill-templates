@@ -23,7 +23,9 @@ do not), test files excluded. A new caller is covered the day it lands.
 
 Limits: this reads fenced `cp` commands, including simple `sudo` and `command`
 prefixes, in document order, with backslash continuations joined and
-`&&`/`;`/`||` split. It does not run commands, follow `cd`, or resolve shell
+`&&`/`;`/`||` split. A relevant logical line that cannot be split into
+parseable shell words exits 2, including ambiguous quoted separators.
+The check does not run commands, follow `cd`, or resolve shell
 variables beyond spelling `$HOME`/`${HOME}` as `~`. A command part that names
 `assets/scripts` must be a parseable `cp` with plain sources, one destination
 and supported options. Unknown flags, conditional copies and directory copies
@@ -92,24 +94,26 @@ def norm_dest(d):
 
 def fenced_commands(text):
     """Logical shell lines inside ``` fences, continuations joined, in order."""
-    out, in_fence, buf = [], False, ""
-    for ln in text.splitlines():
-        if ln.lstrip().startswith("```"):
+    out, in_fence, pending = [], False, None
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
             in_fence = not in_fence
-            if buf:
-                out.append(buf)
-                buf = ""
+            if pending is not None:
+                # Preserve a dangling escape for the command parser to reject.
+                out.append(pending + "\\")
+                pending = None
             continue
-        if not in_fence:
+        if not in_fence or (pending is None and line.lstrip().startswith("#")):
             continue
-        stripped = ln.rstrip()
-        if stripped.endswith("\\"):
-            buf += stripped[:-1] + " "
+        logical_line = (pending or "") + line
+        trailing_escapes = len(line) - len(line.rstrip("\\"))
+        if trailing_escapes % 2:
+            pending = logical_line[:-1]
             continue
-        out.append(buf + stripped)
-        buf = ""
-    if buf:
-        out.append(buf)
+        out.append(logical_line)
+        pending = None
+    if pending is not None:
+        out.append(pending + "\\")
     return out
 
 
@@ -169,20 +173,25 @@ def cp_commands(lines):
         if line.lstrip().startswith("#"):
             continue
         parts = re.split(r"&&|;|\|\|", line)
-        # An unsupported construct can change adjacent parts of this line.
-        unsupported = any(UNSUPPORTED_SHELL.search(part) for part in parts)
-        for part in parts:
+        try:
+            commands = [shlex.split(part) for part in parts]
+        except ValueError:
+            unsupported = True
+        else:
+            unsupported = any(UNSUPPORTED_SHELL.search(part) for part in parts)
+        if unsupported:
+            # An operator or a quote can change adjacent parts of this line.
+            if "assets/scripts" in line:
+                raise Unparseable(line.strip())
             try:
-                toks = shlex.split(part)
+                tokens = shlex.split(line)
             except ValueError:
-                if "assets/scripts" in part:
-                    raise Unparseable(part.strip()) from None
                 continue
+            if any("assets/scripts" in token for token in tokens):
+                raise Unparseable(line.strip())
+            continue
+        for part, toks in zip(parts, commands):
             relevant = "assets/scripts" in part or any("assets/scripts" in token for token in toks)
-            if unsupported:
-                if relevant:
-                    raise Unparseable(line.strip())
-                continue
             while toks and toks[0] in ("sudo", "command"):
                 toks = toks[1:]
             if not toks or toks[0] != "cp":

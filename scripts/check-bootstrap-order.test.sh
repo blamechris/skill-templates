@@ -49,6 +49,7 @@ tpl() { printf '%s\n' "$2" > "$1/generic/session-lifecycle.md"; }   # tpl <root>
 
 SAME='The two copies of `usage_accounting.py` must be the same file version.'
 FENCE='```'
+BACKSLASH='\'
 
 GOOD="Intro.
 
@@ -217,6 +218,68 @@ cp assets/scripts/usage_accounting.py ~/backup/
 ${FENCE}
 $SAME"
 run "a late engine copy to a caller-free directory passes" 0 "$R" "OK:"
+
+# Bash removes a continued newline without inserting space into the path.
+R=$(tree); tpl "$R" "${FENCE}bash
+cp assets/scripts/usage-${BACKSLASH}
+row.py ~/stray/
+${FENCE}
+$GOOD"
+run "a continued caller filename is checked" 1 "$R" "a caller is copied to ~/stray/"
+
+R=$(tree); tpl "$R" "$GOOD
+${FENCE}bash
+env cp assets/${BACKSLASH}
+scripts/usage-row.py ~/stray/
+${FENCE}"
+run "a continued marker still exposes an unsupported command" 2 "$R" \
+  "env cp assets/scripts/usage-row.py ~/stray/"
+
+R=$(tree); tpl "$R" "${FENCE}bash
+# A comment's final backslash is literal ${BACKSLASH}
+cp assets/scripts/usage-row.py ~/stray/
+${FENCE}
+$GOOD"
+run "a full-line comment cannot hide the next copy" 1 "$R" "a caller is copied to ~/stray/"
+
+# An escaped backslash or a backslash followed by space is not a continuation.
+for suffix in "$BACKSLASH$BACKSLASH" "$BACKSLASH "; do
+  R=$(tree); tpl "$R" "$GOOD
+${FENCE}bash
+cp assets/scripts/usage-row.py ~/stray/ $suffix
+${FENCE}"
+  run "rejects a literal backslash suffix '$suffix'" 2 "$R" \
+    "is not plain sources and one destination"
+done
+
+# Leave a dangling continuation at the Markdown fence and at the file end.
+for end in fence EOF; do
+  R=$(tree); tpl "$R" "$GOOD
+${FENCE}bash
+cp assets/scripts/usage-row.py ~/stray/ $BACKSLASH"
+  if [ "$end" = fence ]; then
+    printf '%s\n' "$FENCE" >> "$R/generic/session-lifecycle.md"
+  fi
+  run "rejects a dangling continuation at $end" 2 "$R" \
+    "is not plain sources and one destination"
+done
+
+# Separators inside a quoted string cannot deliver the engine.
+for separator in ';' '&&' '||'; do
+  R=$(tree); tpl "$R" "${FENCE}bash
+printf \"note$separator cp assets/scripts/usage_accounting.py ~/.claude/scripts/$separator note\"
+cp assets/scripts/usage-row.py ~/.claude/scripts/
+${FENCE}
+$SAME"
+  run "rejects a quoted $separator with a phantom engine copy" 2 "$R" "printf"
+done
+
+R=$(tree); tpl "$R" "${FENCE}bash
+printf \"note; cp assets\"/scripts\"/usage_accounting.py ~/.claude/scripts/; note\"
+cp assets/scripts/usage-row.py ~/.claude/scripts/
+${FENCE}
+$SAME"
+run "whole-line tokenization detects a split marker around a quoted separator" 2 "$R" "printf"
 
 # Fail closed.
 R=$(tree); tpl "$R" "${FENCE}bash

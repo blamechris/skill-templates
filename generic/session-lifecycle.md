@@ -21,7 +21,8 @@ Run these in order; each step re-derives state rather than trusting memory:
 2. **Working tree** — `git status && git log --oneline -5`. Name anything dirty; never assume a clean tree. Record the branch you will work on as `SESSION_BRANCH` — this is the session's *claim*, and every write from here on is checked against it (see "During the session"). On resume, changes that match this run's recorded checkpoint may be recovered as its unfinished work after verifying ownership. Treat other dirty files as belonging to another session: report them, leave them alone, and never stage them. Re-claim it whenever you deliberately switch branches — creating the feature branch you will write to is a legitimate switch, and a SESSION_BRANCH still pinned to `main` would make every later write assertion fail on correct work. The assertion exists to catch a branch that moved under you, not one you moved on purpose.
    **Check the write boundary before implementation.** On resume, this is diagnosis only
    until the seed/ledger and applicable holds are reconciled in steps 6–8; defer worktree
-   creation and approval requests for mutations until then. Compare the host's declared sandbox
+   creation, drift repairs, installations, metadata fetches and approval requests for mutations
+   until then. Compare the host's declared sandbox
    with the paths the next operation needs: working files and Git metadata can have different
    access. Owner-write filesystem modes do not establish sandbox permission. If Git metadata
    is protected, prefer the host's supported managed-worktree workflow when available; use
@@ -41,7 +42,7 @@ Run these in order; each step re-derives state rather than trusting memory:
    gh pr list --state open --author "@me"
    gh pr list --state open --search "-author:@me"
    ```
-4. **Skill drift** — run `/skill outdated` and report any drifted skills (fix now only if the session will use them).
+4. **Skill drift** — run `/skill outdated` and report any drifted skills. Repair only skills this session will use, after the seed/ledger and applicable holds are reconciled below and existing authority permits the write.
 5. **Global-conventions sync** — `~/.fleet/AGENTS.md` and `assets/AGENTS.md` in the registry
    are **both authored**, so they drift in both directions at once and a bare `diff -q` cannot say
    which side is right. Run the class-split root, provider-adapter and size check instead:
@@ -49,6 +50,9 @@ Run these in order; each step re-derives state rather than trusting memory:
    ```bash
    python3 ~/.claude/scripts/fleet-check.py    # 0 = floor intact · 1 = FLOOR drift · 2 = could not verify
    ```
+
+   On resume, defer the check's metadata fetch or its approval request until the seed/ledger
+   and applicable holds are reconciled below. A deferred or denied fetch gives no drift verdict.
 
    Exit 1 is a stop: reconcile the named floor rule before long work (land the machine's delta in
    the registry, then copy out). Exit 0 with default drift is information — it names the direction,
@@ -68,7 +72,9 @@ Run these in order; each step re-derives state rather than trusting memory:
    ```
 
    Without the guard `diff` just errors on a machine that has never installed `/next`, which reads
-   as a failed check rather than as "install it". Install (or copy) first, then compare.
+   as a failed check rather than as "install it". Report a missing file now; install or copy
+   only after the seed/ledger and applicable holds are reconciled below and existing authority
+   permits it, then compare. Absence alone grants no installation authority.
 6. **Prior-session state** — read this scope's seed, `$CLAUDE_HANDOFF_DIR/NEXT-<scope>.md` (default dir `~/Obsidian/no-it-all/handoffs/`), plus {{CUSTOMIZE: any session ledger or queue file this repo keeps, e.g. `autonomous-session-<date>.md`, `scratchpad/autonomous-queue.json` — or remove this list if the repo has none}}. `<scope>` is the main worktree's directory basename, resolved from git — `python3 ~/.claude/scripts/session-seed.py path` prints the exact file to open — so every worktree of a repo resolves to the same seed and no `$PWD` test is involved. There is exactly **one** canonical seed per scope, so nothing has to be ranked: no newest-wins rule, no mtime, no tie to resolve. Sibling files named `NEXT-<scope>.<UTC>-<sid>.md`, or `…-<sid>-<n>.md` when two archives landed in one second, are **archived** seeds — a previous session's, parked when this one collided with it. Do not read them by default, but if the canonical seed is missing, say so and list them: the newest archive is usually an unconsumed handoff, and a session that silently starts from nothing is how work gets repeated. Read the seed's header and TL;DR plus the ledger's STATE header — not the full history. Also read the run record named in the seed; the seed names the run's ledger path too, and `/run-report` gives the lookup when it does not. Seeds are **perishable**: each is superseded by the next, and anything in one still worth reading after it is consumed belongs in `docs/records/`, linked from the seed. `/catchup` is the component skill for reconstructing a prior session where installed. Before trusting the seed, run `python3 ~/.claude/scripts/seed-freshness.py --scope <scope>`: STALE means a later decision or merge outdated it, so reconcile before acting on it.
    Before using a seed as actionable context, validate its content with
    `python3 ~/.claude/scripts/session-seed.py verify --file /absolute/path/to/seed.md`.
