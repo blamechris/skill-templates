@@ -122,6 +122,16 @@ class UsageAccountingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             price_usage(dict(plain, speed="fast"), "claude-haiku-4-5-20251001")
 
+    def test_5_5_cache_reads_are_priced_at_a_twentieth_of_input(self):
+        # Opus 5.5 and Sonnet 5.5 read cache at 0.05x base input, not the usual 0.1x.
+        read = {"cache_read_input_tokens": 1000000, "inference_geo": "global"}
+        for model, expected in (("claude-opus-5-5", ".20"), ("claude-sonnet-5-5", ".10"),
+                                ("claude-sonnet-5", ".20")):
+            with self.subTest(model=model):
+                priced = price_usage(read, model)
+                self.assertEqual((priced["lower_usd"], priced["upper_usd"]),
+                                 (Decimal(expected), Decimal(expected)))
+
     def test_streaming_and_copied_partial_choose_one_coherent_response(self):
         selected = Responses()
         initial = rec("2026-09-29T00:00:00Z", "r", "m", "claude-opus-5-5", 2,

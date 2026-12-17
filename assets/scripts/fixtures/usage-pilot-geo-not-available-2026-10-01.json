@@ -13,6 +13,6 @@
     {"input_tokens": 2, "output_tokens": 5711, "cache_creation_input_tokens": 12384, "cache_read_input_tokens": 103991}
   ],
   "cache_lifetime": "1h",
-  "expected_global_lower_usd": "0.6144026",
-  "expected_us_only_upper_usd": "0.67584286"
+  "expected_global_lower_usd": "0.5755183",
+  "expected_us_only_upper_usd": "0.63307013"
 }

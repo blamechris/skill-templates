@@ -2973,6 +2973,36 @@ printf '%s' "$got" | grep -q 'DISCARDED' \
   && ok "a pre-supersession cache is discarded rather than migrated or added to" \
   || bad "a pre-supersession cache is discarded" "$(flat "$got")"
 
+# (g2) The cache holds dollars that are already priced, so one written under another rate
+#      card must be rescanned. The same-card scan is the control: it must still reuse the
+#      cache, or a guard that always rescans would pass.
+got=$("$PY" - "$SUT" "$FIX" <<'PY_G2' 2>&1
+import importlib.util, pathlib, shutil, sys
+spec=importlib.util.spec_from_file_location("up", sys.argv[1])
+up=importlib.util.module_from_spec(spec); spec.loader.exec_module(up)
+fix=pathlib.Path(sys.argv[2]); exec(open(fix/"fixture.py").read())
+root=fix/"g2"; shutil.rmtree(root, ignore_errors=True); root.mkdir(parents=True)
+up.ROOT=root; up.HIST=fix; up.CACHE=fix/"g2_c.json"
+T=1788000000000
+WK=up.week_close(up.datetime.fromtimestamp(T/1000, up.timezone.utc))
+(root/"t.jsonl").write_text(rec(T, COMPLETE)+"\n")
+current=up.price_usage
+def doubled(usage, model):
+    priced=dict(current(usage, model))
+    priced["lower_usd"]*=2; priced["upper_usd"]*=2
+    return priced
+up.price_usage=doubled; up.scan(WK); up.price_usage=current
+same=up.scan(WK)["all"]
+up.RATE_CARD_VERSION="another-rate-card"
+other=up.scan(WK)["all"]
+print("same=%.6f other=%.6f C=%.6f" % (same, other, C),
+      "REPRICED" if abs(same-2*C) < 1e-9 and abs(other-C) < 1e-9 else "MIXED")
+PY_G2
+)
+printf '%s' "$got" | grep -q 'REPRICED' \
+  && ok "a cache priced under another rate card is rescanned, and a same-card cache is reused" \
+  || bad "a cache priced under another rate card is rescanned" "$(flat "$got")"
+
 # (h) A cached entry that cannot be trusted must neither crash the hook nor double-count.
 #     Keeping the stub's cost for one key is a bounded error; unpacking garbage in a
 #     UserPromptSubmit hook and adding a second copy of a cost are not.
