@@ -200,7 +200,7 @@ def week_bounds(close_label):
 # ---------------------------------------------------------------- incremental scan
 
 def _fresh_cache(week):
-    return {"week": week, "v": CACHE_V, "files": {}, "totals": {},
+    return {"week": week, "v": CACHE_V, "rate_card": RATE_CARD_VERSION, "files": {}, "totals": {},
             "seen": {}, "aliases": {}, "pair_keys": {},
             "unpriced": {}, "unidentified": {}}
 
@@ -220,6 +220,7 @@ def _load_cache(week):
         # malformed cache crashed the hook with no self-repair. ValueError covers
         # JSONDecodeError and UnicodeDecodeError (invalid UTF-8) alike.
         if (isinstance(c, dict) and c.get("week") == week and c.get("v") == CACHE_V
+                and c.get("rate_card") == RATE_CARD_VERSION   # it holds priced dollars
                 and isinstance(c.get("files"), dict) and isinstance(c.get("seen"), dict)):
             c["totals"] = c["totals"] if isinstance(c.get("totals"), dict) else {}
             return c
