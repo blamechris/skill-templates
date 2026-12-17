@@ -6,12 +6,12 @@ from decimal import Decimal
 from datetime import datetime
 from pathlib import Path
 
-RATE_CARD_VERSION = "anthropic-standard-global-2026-10-01-geo-bounds"
+RATE_CARD_VERSION = "anthropic-standard-global-2026-12-16-geo-bounds"
 # USD per million: uncached input, output, 5m write, 1h write, cache read.
 RATES = {
     "claude-opus-5-5": (4, 20, 5, 8, ".20"),
     "claude-sonnet-5": (2, 10, "2.50", 4, ".20"),
-    "claude-sonnet-5-5": (2, 10, "2.50", 4, ".20"),
+    "claude-sonnet-5-5": (2, 10, "2.50", 4, ".10"),
     "claude-haiku-4-5-20251001": (1, 5, "1.25", 2, ".10"),
     "claude-haiku-4-5": (1, 5, "1.25", 2, ".10"),
     "claude-opus-5": (5, 25, "6.25", 10, ".50"),
