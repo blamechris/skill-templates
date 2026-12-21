@@ -56,6 +56,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -495,7 +496,7 @@ def delete_branches(audit, vault_dir, candidates, today, stamp):
     is still the recorded one (update-ref with an old value is atomic). The note stores each
     name losslessly as a ready-to-run, shell-quoted restore command."""
     os.makedirs(vault_dir, exist_ok=True)
-    p = os.path.join(vault_dir, "%s-%s-branches-deleted.md" % (today, stamp))
+    p = os.path.join(vault_dir, "%s-%s-%s-branches-deleted.md" % (today, stamp, secrets.token_hex(3)))  # unique: two runs in one second must not collide
     lines = ["---", "type: worktree-branches-deleted", "date: %s" % today, 'scope: "fleet"', "---",
              "# Local branches deleted with their merged worktrees", "",
              "Each line restores one branch (objects stay until git gc; a merged PR's head is also kept by GitHub as `refs/pull/<n>/head`).",

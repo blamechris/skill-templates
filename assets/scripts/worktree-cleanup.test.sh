@@ -335,8 +335,7 @@ git -C "$REPO" worktree add -q -b z-ff "$TMP/proj/app-z" main; age "$TMP/proj/ap
 git -C "$REPO" merge -q --ff-only z-ff && git -C "$REPO" update-ref refs/remotes/origin/main main
 replan
 check "ff-merged worktree with commits planned REMOVE" "[ \"\$(act app-z action)\" = REMOVE ]"
-zout=$(apply_one "$TMP/proj/app-z")
-[ -d "$TMP/proj/app-z" ] || branch_exists z-ff && echo "DIAG apply output: $zout" && git -C "$REPO" branch -a -vv | head -20
+apply_one "$TMP/proj/app-z" >/dev/null
 check "ancestor-proof branch with commits deleted" "! branch_exists z-ff && [ ! -d $TMP/proj/app-z ]"
 
 TOTAL=$((PASS+FAIL))
