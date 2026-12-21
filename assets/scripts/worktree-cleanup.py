@@ -33,8 +33,18 @@ bundle of unpreserved commits, a binary patch of tracked edits and a tarball of 
 + ignored non-rebuildable files (size-capped), verifies each, optionally pushes the branch
 (`--push`, plain non-force push of the branch to origin), writes ONE short vault note, and
 only then runs `git worktree remove`. `--force` is used solely when the untracked set
-re-listed at that moment equals the set just archived. Branches are never deleted; the
-archive never leaves this machine unless `--push` is given.
+re-listed at that moment equals the set just archived. The archive never leaves this
+machine unless `--push` is given.
+
+BRANCHES (standard behaviour, `--keep-branches` turns it off): after a worktree is removed,
+its LOCAL branch is deleted only when merged is PROVEN: the branch tip equals the removed
+worktree's HEAD and is an ancestor of the default branch's tracking ref, OR the audit found a
+merged PR whose head equals the tip (squash merges look unmerged to git). Never deleted: the
+default branch, a name like main/master/develop/trunk/release*/hotfix*, a branch GitHub reports
+as protected (an unanswered check counts as protected), an unmerged branch, a branch whose tip
+moved. Remote branches are never touched. Every branch name and tip SHA goes into ONE vault
+note (written, O_EXCL, before the first deletion) with a restore command; if the note cannot
+be written nothing is deleted.
 
 Exit: 0 ok, 1 an apply step was refused or failed (what was done is printed), 2 usage or
 the audit could not be read. Python 3 stdlib only.
@@ -46,9 +56,11 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import urllib.parse
 import tarfile
 
 sys.dont_write_bytecode = True  # importing the sibling audit must not leave __pycache__ beside it
@@ -411,6 +423,80 @@ def idle(audit, wt):
     return cw is not None and not any(inside(c, wt) for c in cw)
 
 
+PROTECTED_NAME = re.compile(r"^(main|master|develop|development|trunk|stable|production|release([/-].*)?|hotfix([/-].*)?)$")
+
+
+def gh_protected(audit, repo, branch):
+    """True/False when GitHub answers, None when it cannot (treated as protected)."""
+    slug = audit.gh_slug(repo)
+    if not slug:
+        return False  # not a GitHub remote: only the name rules apply
+    if not shutil.which("gh"):
+        return None
+    p = subprocess.run(["gh", "api", "repos/%s/branches/%s" % (slug, urllib.parse.quote(branch, safe="")), "--jq", ".protected"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                       env=dict(os.environ, GH_PROMPT_DISABLED="1"))
+    if p.returncode == 0:
+        return p.stdout.strip() == "true"
+    if "404" in p.stderr or "Not Found" in p.stderr:
+        return False  # no such branch on the remote, so nothing there to be protected
+    return None
+
+
+def merged_proof(audit, repo, fresh, base):
+    """-> (reason, tip) when the local branch of a removed worktree is provably merged, else (None, why)."""
+    b = fresh.get("branch")
+    if not b or fresh.get("detached"):
+        return None, "no branch"
+    tip = git(["rev-parse", "--verify", "-q", "refs/heads/%s" % b], repo, ok=(0, 1)).decode().strip()
+    if not tip:
+        return None, "branch ref is gone"
+    if tip != fresh["head"]:
+        return None, "branch tip differs from the removed worktree's HEAD"
+    default = (base or "").rsplit("/", 1)[-1]
+    if b == default or PROTECTED_NAME.match(b):
+        return None, "default or protected name"
+    cur = git(["symbolic-ref", "-q", "--short", "HEAD"], repo, ok=(0, 1)).decode().strip()
+    if b == cur:
+        return None, "checked out in the main checkout"
+    prot = gh_protected(audit, repo, b)
+    if prot is None or prot:
+        return None, "protected (or protection could not be checked)"
+    if base:
+        rc = subprocess.run(GIT + ["merge-base", "--is-ancestor", tip, base], cwd=repo, capture_output=True,
+                            stdin=subprocess.DEVNULL).returncode
+        if rc == 0:
+            return "ancestor of %s" % base, tip
+    if fresh.get("merged_pr_head"):
+        return "merged PR whose head equals the tip", tip
+    return None, "not proven merged"
+
+
+def delete_branches(vault_dir, candidates, today, stamp):
+    """Record every (branch, tip) in one vault note FIRST, then delete each ref only if its tip
+    is still the recorded one (update-ref with an old value is atomic). Returns (deleted, refused)."""
+    os.makedirs(vault_dir, exist_ok=True)
+    p = os.path.join(vault_dir, "%s-%s-branches-deleted.md" % (today, stamp))
+    lines = ["---", "type: worktree-branches-deleted", "date: %s" % today, 'scope: "fleet"', "---",
+             "# Local branches deleted with their merged worktrees", "",
+             "Restore one with `git -C <repo> branch <branch> <tip>` (objects stay until git gc; a merged PR's head is also kept by GitHub as `refs/pull/<n>/head`).", "",
+             "| Repo | Branch | Tip | Proof |", "|---|---|---|---|"]
+    for c in candidates:
+        lines.append("| %s | `%s` | `%s` | %s |" % (safe_text(tilde(c["repo"])), safe_text(c["branch"]), c["tip"], c["proof"]))
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)  # failure here: nothing is deleted
+    with os.fdopen(fd, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    deleted, refused = [], []
+    for c in candidates:
+        try:
+            git(["update-ref", "-d", "refs/heads/%s" % c["branch"], c["tip"]], c["repo"])
+            git(["config", "--remove-section", "branch.%s" % c["branch"]], c["repo"], ok=(0, 1, 128))
+            deleted.append(c)
+        except RuntimeError as e:
+            refused.append((c, str(e)))
+    return p, deleted, refused
+
+
 def cmd_apply(a):
     if not a.yes:
         print("worktree-cleanup: apply needs --yes (this is a dry run: nothing changed)", file=sys.stderr)
@@ -433,6 +519,7 @@ def cmd_apply(a):
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     status = 0
     to_prune = {}  # repo -> set of validated missing paths
+    branch_candidates = []  # branches of worktrees removed in this run whose merge is proven
     for raw_path in a.path:
         key = os.path.realpath(os.path.expanduser(raw_path))
         row = by_path.get(key)
@@ -491,12 +578,31 @@ def cmd_apply(a):
             if not idle(audit, key):
                 raise RuntimeError("a process now has its cwd here; nothing removed%s" % (", archive kept at %s" % dest if dest else ""))
             git(["worktree", "remove"] + (["--force"] if force else []) + [key], repo)
+            if not a.keep_branches:
+                why, tip = merged_proof(audit, repo, fresh, fresh.get("_base"))
+                if why:
+                    branch_candidates.append({"repo": repo, "branch": fresh["branch"], "tip": tip, "proof": why})
+                else:
+                    print("BRANCH-KEPT %s [%s]: %s" % (tilde(repo), fresh.get("branch") or "-", tip))
             if man is not None:
                 note = vault_note(vault_dir, fresh, repo, man, dest, pushed, today, "%s-%s" % (stamp, tag))
             print("%-8s %s%s%s" % ("ARCHIVED" if note else "REMOVED", tilde(key),
                                    (" -> %s" % tilde(dest)) if note else "", ("\n         note: %s" % note) if note else ""))
         except Exception as e:  # one bad path must not abort the rest of the batch
             print("REFUSED  %s: %s: %s" % (tilde(key), type(e).__name__, e) if not isinstance(e, RuntimeError) else "REFUSED  %s: %s" % (tilde(key), e), file=sys.stderr)
+            status = 1
+    if branch_candidates:
+        try:
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%H%M%S")
+            note, deleted, refused = delete_branches(vault_dir, branch_candidates, today, stamp)
+            for c in deleted:
+                print("BRANCH-DELETED %s [%s] tip %s (%s)" % (tilde(c["repo"]), c["branch"], c["tip"][:10], c["proof"]))
+            for c, why in refused:
+                print("REFUSED  branch %s in %s: %s" % (c["branch"], tilde(c["repo"]), why), file=sys.stderr)
+                status = 1
+            print("         branch note: %s" % note)
+        except Exception as e:
+            print("REFUSED  branch deletion (record could not be written, nothing deleted): %s" % e, file=sys.stderr)
             status = 1
     for repo, validated in to_prune.items():
         try:
@@ -527,6 +633,7 @@ def main(argv=None):
     q.add_argument("--archive-dir", default="~/.claude/worktree-archive")
     q.add_argument("--vault-dir", default=os.environ.get("WORKTREE_CLEANUP_VAULT_DIR", "~/Obsidian/no-it-all/records/worktree-archive"))
     q.add_argument("--push", action="store_true")
+    q.add_argument("--keep-branches", action="store_true", help="do not delete the local branch of a removed, proven-merged worktree")
     q.add_argument("--audit-arg", action="append", default=[])
     q.add_argument("--max-archive-mb", type=int, default=500)
     q.add_argument("--yes", action="store_true")
