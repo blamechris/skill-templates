@@ -3388,5 +3388,28 @@
       ],
       "note": "Stated twice on purpose (Boundaries and step 8). Deleting both turns the guard red. A pattern kill once took down a production daemon and runners."
     }
+  ],
+  "worktree-cleanup": [
+    {
+      "label": "dry-run-default",
+      "anyOf": [
+        "Dry run is the default and the contract"
+      ],
+      "note": "Binds the sentence that keeps the skill report-only until the user names rows to act on. Deleting it is the failure that turns a cleanup into silent deletion."
+    },
+    {
+      "label": "no-manual-rm",
+      "anyOf": [
+        "`rm -rf` a worktree, a leftover or an orphan"
+      ],
+      "note": "Binds the first Never bullet: orphans and leftovers have no git facts to verify, so they are handed to the user, never removed by the agent."
+    },
+    {
+      "label": "skip-running-process",
+      "anyOf": [
+        "\\*\\*Skip any worktree with a running process\\.\\*\\*"
+      ],
+      "note": "Binds the liveness rule the user stated explicitly; the code enforces it but a rewritten skill must still say it."
+    }
   ]
 }

@@ -1,7 +1,7 @@
 {
   "registry": "blamechris/skill-templates",
-  "generatedFromCommit": "2d8cfbb",
-  "skillCount": 46,
+  "generatedFromCommit": "c19c774",
+  "skillCount": 47,
   "skills": [
     {
       "name": "agent-review",
@@ -3706,6 +3706,35 @@
             "never restart at #1 because you did not look",
             "[Rr]ead the last note.s series number and add one"
           ]
+        }
+      ]
+    },
+    {
+      "name": "worktree-cleanup",
+      "hash": "c19c774",
+      "lines": 111,
+      "description": "Find every git worktree across the machine's repos, flag the duplicate, merged, stale and orphaned ones (including leftovers in `/private/tmp` and `.claude/worktrees`), prove nothing would be lost, then archive or remove only what is safe. Report-only by default: nothing is changed until the user says yes to a specific list.",
+      "guards": [
+        {
+          "label": "dry-run-default",
+          "anyOf": [
+            "Dry run is the default and the contract"
+          ],
+          "note": "Binds the sentence that keeps the skill report-only until the user names rows to act on. Deleting it is the failure that turns a cleanup into silent deletion."
+        },
+        {
+          "label": "no-manual-rm",
+          "anyOf": [
+            "`rm -rf` a worktree, a leftover or an orphan"
+          ],
+          "note": "Binds the first Never bullet: orphans and leftovers have no git facts to verify, so they are handed to the user, never removed by the agent."
+        },
+        {
+          "label": "skip-running-process",
+          "anyOf": [
+            "\\*\\*Skip any worktree with a running process\\.\\*\\*"
+          ],
+          "note": "Binds the liveness rule the user stated explicitly; the code enforces it but a rewritten skill must still say it."
         }
       ]
     }
