@@ -3410,6 +3410,13 @@
         "\\*\\*Skip any worktree with a running process\\.\\*\\*"
       ],
       "note": "Binds the liveness rule the user stated explicitly; the code enforces it but a rewritten skill must still say it."
+    },
+    {
+      "label": "branch-deletion-needs-proof",
+      "anyOf": [
+        "Delete a default, protected or unmerged branch"
+      ],
+      "note": "Binds the Never bullet that limits branch deletion to proven-merged local branches; without it a rewritten skill could delete branches by age or guess."
     }
   ]
 }

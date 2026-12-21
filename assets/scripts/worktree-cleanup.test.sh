@@ -10,7 +10,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 export PYTHONDONTWRITEBYTECODE=1
 SUT="$HERE/worktree-cleanup.py"
-EXPECTED_TOTAL=42
+EXPECTED_TOTAL=59
 TMP=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/worktree-cleanup-test.XXXXXX")" && pwd -P)
 trap 'rm -rf "$TMP"' EXIT
 export PATH="$PATH:/usr/sbin"
@@ -30,7 +30,21 @@ mkdir -p "$TMP/proj" "$TMP/arch" "$TMP/vault"
 FAKEBIN="$TMP/fakebin"; mkdir -p "$FAKEBIN"
 # GH_HOOK (a shell snippet) runs during `gh`, i.e. inside apply's fresh audit: it simulates a change
 # made after the plan and after the audit started.
-printf '#!/bin/sh\n[ -n "${GH_HOOK:-}" ] && sh -c "$GH_HOOK"\necho "[]"\n' > "$FAKEBIN/gh"; chmod +x "$FAKEBIN/gh"
+cat > "$FAKEBIN/gh" <<'GH'
+#!/bin/sh
+[ -n "${GH_HOOK:-}" ] && sh -c "$GH_HOOK"
+case "$1" in
+  api) [ -n "${GH_API_SLEEP:-}" ] && sleep "$GH_API_SLEEP"
+       case "$2" in
+         repos/o/app) [ "${GH_REPO_FAIL:-}" = 1 ] && { echo "HTTP 404 Not Found" >&2; exit 1; }; echo 123 ;;
+         *) [ "${GH_API_FAIL:-}" = 1 ] && { echo "boom" >&2; exit 1; }
+            [ "${GH_API_404:-}" = 1 ] && { echo "HTTP 404 Not Found" >&2; exit 1; }
+            echo "${GH_PROTECTED_OUT:-false}" ;;
+       esac ;;
+  *) echo "${GH_PR_JSON:-[]}" ;;
+esac
+GH
+chmod +x "$FAKEBIN/gh"
 # Fake lsof (not installed on every CI image, and a real process cannot be pinned deterministically):
 # prints $FAKE_LSOF_FILE verbatim as `n<cwd>` lines; exit 0 with no output means "nothing is busy".
 printf '#!/bin/sh\n[ -n "${FAKE_LSOF_FILE:-}" ] && cat "$FAKE_LSOF_FILE"\nexit 0\n' > "$FAKEBIN/lsof"; chmod +x "$FAKEBIN/lsof"
@@ -45,6 +59,8 @@ git init -q -b main "$REPO"
 
 # A: clean, head == base          -> REMOVE
 git -C "$REPO" worktree add -q -b a-clean "$TMP/proj/app-a" main
+git -C "$REPO" push -q origin a-clean   # a remote branch that must survive local branch deletion
+A_TIP=$(git -C "$REPO" rev-parse a-clean)
 # B: unmerged commit + dirty + untracked + ignored -> ARCHIVE
 git -C "$REPO" worktree add -q -b b-work "$TMP/proj/app-b" main
 ( cd "$TMP/proj/app-b" && echo more > g.txt && git add g.txt && git commit -qm work && echo edit >> f.txt \
@@ -95,7 +111,9 @@ rm -f "$FAKE_LSOF_FILE"; unset FAKE_LSOF_FILE
 # REMOVE (A)
 python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-a" --archive-dir "$TMP/arch" --vault-dir "$TMP/vault" "${AUD[@]}" --yes >/dev/null 2>&1; rc=$?
 check "A removed" "[ $rc -eq 0 ] && [ ! -d $TMP/proj/app-a ]"
-check "A branch survives" "git -C $REPO rev-parse -q --verify refs/heads/a-clean >/dev/null"
+check "A merged branch deleted locally" "! git -C $REPO rev-parse -q --verify refs/heads/a-clean >/dev/null"
+check "A remote branch untouched" "git -C $TMP/bare.git rev-parse -q --verify refs/heads/a-clean >/dev/null"
+check "branch note records name and tip before deletion" "grep -q \"a-clean.*$A_TIP\" $TMP/vault/*branches-deleted.md"
 
 # ARCHIVE (B)
 bout=$(python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-b" --archive-dir "$TMP/arch" --vault-dir "$TMP/vault" "${AUD[@]}" --yes 2>&1); rc=$?
@@ -107,7 +125,7 @@ check "B patch holds the tracked edit" "grep -q '^+edit' $D/tracked.patch"
 check "B tarball has untracked + ignored" "tar tzf $D/files.tgz | grep -q untracked.txt && tar tzf $D/files.tgz | grep -q run.log"
 check "B manifest hashes recorded" "grep -q head.bundle $D/manifest.json"
 check "B branch survives" "git -C $REPO rev-parse -q --verify refs/heads/b-work >/dev/null"
-check "exactly one short vault note" "[ \$(ls $TMP/vault | wc -l) -eq 1 ] && [ \$(wc -l < $TMP/vault/*.md) -lt 20 ]"
+check "exactly one short archive note" "[ \$(ls $TMP/vault/*app-b* | wc -l) -eq 1 ] && [ \$(wc -l < $TMP/vault/*app-b*.md) -lt 20 ]"
 
 # PRUNE-REF (E), blocked when it would drop an unselected entry
 python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-e" --archive-dir "$TMP/arch" --vault-dir "$TMP/vault" "${AUD[@]}" --yes >/dev/null 2>&1; rc=$?
@@ -245,6 +263,80 @@ git -C "$REPO" worktree add -q -b r-hard "$TMP/proj/app-r" main; age "$TMP/proj/
 ( cd "$TMP/proj/app-r" && echo h > h1.txt && ln h1.txt h2.txt )
 replan
 check "hardlinked untracked files are REVIEW" "[ \"\$(act app-r action)\" = REVIEW ]"
+
+
+# ---- branch deletion ------------------------------------------------------------------------------
+mkwt() { git -C "$REPO" worktree add -q -b "$1" "$TMP/proj/app-$2" main; age "$TMP/proj/app-$2"; }
+branch_exists() { git -C "$REPO" rev-parse -q --verify "refs/heads/$1" >/dev/null; }
+
+# squash-merged: tip is NOT an ancestor of base, but a merged PR whose head equals the tip proves it
+mkwt s-squash s; ( cd "$TMP/proj/app-s" && echo sq > sq.txt && git add sq.txt && git commit -qm sq )
+( cd "$TMP/proj/app-s" && GIT_COMMITTER_DATE="2020-01-01T00:00:00" git commit -q --amend --no-edit --date=2020-01-01T00:00:00 )
+S_TIP=$(git -C "$REPO" rev-parse s-squash)
+export GH_PR_JSON="[{\"number\":1,\"state\":\"MERGED\",\"headRefOid\":\"$S_TIP\"}]"
+replan
+check "squash-merged worktree planned REMOVE" "[ \"\$(act app-s action)\" = REMOVE ]"
+apply_one "$TMP/proj/app-s" >/dev/null
+check "squash-merged branch deleted on PR proof" "! branch_exists s-squash && ! [ -d $TMP/proj/app-s ]"
+unset GH_PR_JSON
+
+# protected (per GitHub), unknown protection, --keep-branches, and unmerged: all keep the branch
+mkwt t-prot t; mkwt u-unknown u; mkwt v-keep v
+replan
+GH_PROTECTED_OUT=true apply_one "$TMP/proj/app-t" >/dev/null
+check "protected branch kept (worktree still removed)" "branch_exists t-prot && [ ! -d $TMP/proj/app-t ]"
+GH_API_FAIL=1 apply_one "$TMP/proj/app-u" >/dev/null
+check "unanswered protection check keeps the branch" "branch_exists u-unknown && [ ! -d $TMP/proj/app-u ]"
+python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-v" --archive-dir "$TMP/arch" --vault-dir "$TMP/vault" --keep-branches "${AUD[@]}" --yes >/dev/null 2>&1
+check "--keep-branches keeps the branch" "branch_exists v-keep && [ ! -d $TMP/proj/app-v ]"
+check "unmerged (archived) branch kept" "branch_exists b-work"
+
+# a name-protected branch is kept even when GitHub says unprotected
+git -C "$REPO" worktree add -q -b release/9 "$TMP/proj/app-w" main; age "$TMP/proj/app-w"
+replan
+apply_one "$TMP/proj/app-w" >/dev/null
+check "release/* branch kept by name rule, worktree removed" "branch_exists release/9 && [ ! -d $TMP/proj/app-w ]"
+
+# nothing is deleted when the record cannot be written (vault dir is a file)
+mkwt x-norec x; replan
+: > "$TMP/notadir"
+python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-x" --archive-dir "$TMP/arch" --vault-dir "$TMP/notadir" "${AUD[@]}" --yes >/dev/null 2>&1; rc=$?
+check "unwritable record: branch not deleted, worktree already gone" "branch_exists x-norec && [ $rc -ne 0 ] && [ ! -d $TMP/proj/app-x ]"
+
+
+# ---- review round for the branch feature -----------------------------------------------------------
+# gh timing out in the branch proof must not lose the archive note or the success line
+git -C "$REPO" worktree add -q -b y-arch "$TMP/proj/app-y" main; age "$TMP/proj/app-y"
+( cd "$TMP/proj/app-y" && echo y > y.txt && git add y.txt && git commit -qm y && echo yy > untracked-y.txt )
+( cd "$TMP/proj/app-y" && GIT_COMMITTER_DATE="2020-01-01T00:00:00" git commit -q --amend --no-edit --date=2020-01-01T00:00:00 )
+replan
+out=$(WORKTREE_CLEANUP_GH_TIMEOUT=1 GH_API_SLEEP=3 apply_one "$TMP/proj/app-y"); rc=$?
+check "gh timeout: archive still reported, note kept, branch kept" "[ $rc -eq 0 ] && [ ! -d $TMP/proj/app-y ] && ls $TMP/vault/*app-y*.md >/dev/null 2>&1 && branch_exists y-arch && grep -q ARCHIVED <<<\"\$out\""
+
+# 404 from the branch endpoint: unprotected only if the repo itself is visible to the token
+mkwt p404 e1; mkwt p404b e2; replan
+GH_API_404=1 apply_one "$TMP/proj/app-e1" >/dev/null
+check "404 with a visible repo: branch deleted" "! branch_exists p404"
+GH_API_404=1 GH_REPO_FAIL=1 apply_one "$TMP/proj/app-e2" >/dev/null
+check "404 with an invisible repo: branch kept" "branch_exists p404b"
+
+# names with characters a sanitiser would mangle are recorded exactly and restorable
+git -C "$REPO" worktree add -q -b 'fix#12' "$TMP/proj/app-odd" main; age "$TMP/proj/app-odd"; replan
+apply_one "$TMP/proj/app-odd" >/dev/null
+ODD_TIP=$(grep -h "fix#12" $TMP/vault/*branches-deleted.md | sed -n 's/.* \([0-9a-f]\{40\}\) .*/\1/p' | head -1)
+check "odd branch name deleted" "! branch_exists 'fix#12'"
+bash -c "$(grep -h "fix#12" $TMP/vault/*branches-deleted.md | sed 's/   # .*//' )" 2>/dev/null
+check "recorded restore command brings the odd name back" "branch_exists 'fix#12' && [ \"\$(git -C $REPO rev-parse 'fix#12')\" = \"\$ODD_TIP\" ]"
+
+# a real merged branch WITH commits (tip != base before the merge) is deleted by the ancestor proof
+git -C "$REPO" worktree add -q -b z-ff "$TMP/proj/app-z" main; age "$TMP/proj/app-z"
+( cd "$TMP/proj/app-z" && echo z > z.txt && git add z.txt && git commit -qm z )
+( cd "$TMP/proj/app-z" && GIT_COMMITTER_DATE="2020-01-01T00:00:00" git commit -q --amend --no-edit --date=2020-01-01T00:00:00 )
+git -C "$REPO" merge -q --ff-only z-ff && git -C "$REPO" update-ref refs/remotes/origin/main main
+replan
+check "ff-merged worktree with commits planned REMOVE" "[ \"\$(act app-z action)\" = REMOVE ]"
+apply_one "$TMP/proj/app-z" >/dev/null
+check "ancestor-proof branch with commits deleted" "! branch_exists z-ff && [ ! -d $TMP/proj/app-z ]"
 
 TOTAL=$((PASS+FAIL))
 echo "worktree-cleanup.test: $PASS passed, $FAIL failed (of $TOTAL)"

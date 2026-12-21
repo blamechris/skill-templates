@@ -1,6 +1,6 @@
 {
   "registry": "blamechris/skill-templates",
-  "generatedFromCommit": "c19c774",
+  "generatedFromCommit": "29b251d",
   "skillCount": 47,
   "skills": [
     {
@@ -3711,8 +3711,8 @@
     },
     {
       "name": "worktree-cleanup",
-      "hash": "c19c774",
-      "lines": 111,
+      "hash": "29b251d",
+      "lines": 114,
       "description": "Find every git worktree across the machine's repos, flag the duplicate, merged, stale and orphaned ones (including leftovers in `/private/tmp` and `.claude/worktrees`), prove nothing would be lost, then archive or remove only what is safe. Report-only by default: nothing is changed until the user says yes to a specific list.",
       "guards": [
         {
@@ -3735,6 +3735,13 @@
             "\\*\\*Skip any worktree with a running process\\.\\*\\*"
           ],
           "note": "Binds the liveness rule the user stated explicitly; the code enforces it but a rewritten skill must still say it."
+        },
+        {
+          "label": "branch-deletion-needs-proof",
+          "anyOf": [
+            "Delete a default, protected or unmerged branch"
+          ],
+          "note": "Binds the Never bullet that limits branch deletion to proven-merged local branches; without it a rewritten skill could delete branches by age or guess."
         }
       ]
     }

@@ -11,6 +11,7 @@ Use this for a periodic sweep or when disk fills with agent worktrees. It is the
   - `--repo=PATH` — limit to one repo.
   - `--stale-days=N` — age threshold for the "stale" tag (default 14).
   - `--apply` — after showing the plan, ask which rows to act on. **Never** acts without that answer; see Step 5.
+  - `--keep-branches` — with `--apply`, keep the local branch of every removed worktree. Default is to delete it when merge is proven (Step 5).
   - `--push` — with `--apply`, also push an unpreserved branch to `origin` (plain non-force push). Off by default: pushing publishes work, and many repos are public.
 
 No arguments means the dry run (Steps 1-4 only).
@@ -64,7 +65,7 @@ For each `ARCHIVE` row `apply` writes, outside any worktree (`~/.claude/worktree
 - `files.tgz` — untracked and ignored non-rebuildable files (size-capped, default 500 MiB; over the cap the worktree is `REVIEW`, not trimmed), checked member-by-member against the files on disk;
 - `manifest.json` — sha256 of each file.
 
-Branches are never deleted. `--push` additionally pushes the branch to `origin`.
+`--push` additionally pushes the branch to `origin`.
 
 ### 5. Apply (only on an explicit yes)
 
@@ -84,13 +85,14 @@ Branches are never deleted. `--push` additionally pushes the branch to `origin`.
    git -C <vault> add -- <note path> && git -C <vault> commit -m "docs: worktree archive notes" -- <note path>
    ```
 
-5. Re-run Step 1 and show the before/after counts and reclaimed space. Report anything that was refused.
+5. **Merged local branches are deleted, as standard behaviour.** After a worktree is removed, `apply` deletes its local branch only when merged is *proven*: the tip equals the removed worktree's HEAD and is an ancestor of the default branch, or a merged PR's head equals the tip (a squash merge looks unmerged to git). It never deletes the default branch, a `main`/`master`/`develop`/`trunk`/`release*`/`hotfix*` name, a branch GitHub reports protected (an unanswered check counts as protected), an unmerged branch, or a branch whose tip moved, and it never touches remote branches. All branch names and tip SHAs are written to one vault note *before* the first deletion (no note, no deletion), as ready-to-run, shell-quoted restore commands (`git -C <repo> branch -- <branch> <tip>`, names recorded exactly). A branch still checked out in another worktree is kept. Caveat: the merged-PR proof comes from the audit and does not check which branch the PR merged into, so a PR merged into a stacked branch counts; the tip stays restorable from the note and the PR's head ref. Commit that note like the archive notes. Pass `--keep-branches` to skip all of it.
+6. Re-run Step 1 and show the before/after counts and reclaimed space. Report anything that was refused.
 
 ### 6. Never
 
 - `rm -rf` a worktree, a leftover or an orphan, or run `git worktree remove --force` yourself. Orphans and leftovers have no git facts to verify; hand the user the list.
 - `git worktree prune` directly (it drops every missing entry, including one on an unmounted volume). `apply` prunes only when git's own prunable set (directory gone, or its `.git` file missing) equals exactly the paths validated as `PRUNE-REF` in that run (otherwise nothing is pruned), and first pins a detached HEAD under `refs/archive/prune/` so its commits survive.
-- Delete a branch, stash or remote ref.
+- Delete a default, protected or unmerged branch, a stash, or any remote ref. (`apply` deletes only proven-merged local branches of the worktrees it removed, after recording them.)
 - Act on a plan older than the current session without re-planning; `apply` re-audits anyway and refuses on drift.
 - Push without `--push`, or force-push at all.
 
@@ -98,6 +100,7 @@ Branches are never deleted. `--push` additionally pushes the branch to `origin`.
 
 - **Dry run is the default and the contract.** A skill invocation that ends after Step 3 changed nothing on disk except the plan file under `~/.claude/state/`.
 - **Unknown is KEEP.** Missing `gh`, an offline remote, no `lsof`, an unreadable seed directory: each makes a worktree KEEP or REVIEW with the reason shown, never "clean".
+- **Branch deletion needs proof, not age.** Staleness never justifies deleting a branch; only the ancestor or merged-PR-head proof does.
 - **Duplicates** are only flagged. Removing one copy still needs that copy to be class A/ARCHIVE on its own merits.
 - **Commit the notes, not the archive.** The archive directory can hold secrets from ignored files (`.env`); it stays local and is never committed. The vault note only points at it.
 - **No attribution** in vault notes or commit messages.
