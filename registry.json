@@ -1,6 +1,6 @@
 {
   "registry": "blamechris/skill-templates",
-  "generatedFromCommit": "1d2d619",
+  "generatedFromCommit": "c19c774",
   "skillCount": 47,
   "skills": [
     {
@@ -3711,7 +3711,7 @@
     },
     {
       "name": "worktree-cleanup",
-      "hash": "1d2d619",
+      "hash": "c19c774",
       "lines": 111,
       "description": "Find every git worktree across the machine's repos, flag the duplicate, merged, stale and orphaned ones (including leftovers in `/private/tmp` and `.claude/worktrees`), prove nothing would be lost, then archive or remove only what is safe. Report-only by default: nothing is changed until the user says yes to a specific list.",
       "guards": [

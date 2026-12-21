@@ -77,7 +77,7 @@ Branches are never deleted. `--push` additionally pushes the branch to `origin`.
      --vault-dir {{CUSTOMIZE: vault records dir}} --path <abs path> --path <abs path> --yes
    ```
 
-   Per path it re-audits, snapshots (HEAD, tracked diff, a digest of every untracked/ignored file), archives, verifies the tarball against the snapshot, then **re-snapshots and re-checks liveness immediately before** `git worktree remove`; `--force` is passed only when that second snapshot is identical to the first, because `--force` discards whatever git sees as dirty. Any difference, or a process that appeared meanwhile, stops removal and keeps the archive. A refusal prints the reason and leaves the worktree untouched; nothing is retried with a bigger hammer. A window of a few milliseconds between the final check and the remove remains; it is the reason running processes are checked twice.
+   Per path it re-audits, snapshots (HEAD, tracked diff, a digest of every untracked/ignored file), archives, verifies the tarball against the snapshot, then **re-snapshots and re-checks liveness immediately before** `git worktree remove`; `--force` is passed only when that second snapshot is identical to the first, because `--force` discards whatever git sees as dirty. Any difference, or a process that appeared meanwhile, stops removal and keeps the archive. A refusal prints the reason and leaves the worktree untouched (an archive already written is kept and named in the message; a retry makes a new timestamped one); nothing is retried with a bigger hammer. The snapshot is taken after the fresh audit and HEAD must still be the audited commit, so an edit made in between is archived or refused, never dropped. The vault note is written only after the removal succeeded. A window of a few milliseconds between the final check and the remove remains; it is the reason running processes are checked twice.
 4. **Vault note per archived worktree.** `apply` writes one short note per `ARCHIVE` row to the `--vault-dir` you passed (default: `$WORKTREE_CLEANUP_VAULT_DIR`, else the maintainer vault's records folder; always pass it explicitly on another machine) (repo, branch, head, what was preserved, where, how to restore, ~10 lines; deliberately not file-by-file). Commit those notes with explicit paths only:
 
    ```bash
@@ -89,7 +89,7 @@ Branches are never deleted. `--push` additionally pushes the branch to `origin`.
 ### 6. Never
 
 - `rm -rf` a worktree, a leftover or an orphan, or run `git worktree remove --force` yourself. Orphans and leftovers have no git facts to verify; hand the user the list.
-- `git worktree prune` directly (it drops every missing entry, including one on an unmounted volume). `apply` prunes only when git's set of missing, unlocked entries equals exactly the paths validated as `PRUNE-REF` in that run (otherwise nothing is pruned), and first pins a detached HEAD under `refs/archive/prune/` so its commits survive.
+- `git worktree prune` directly (it drops every missing entry, including one on an unmounted volume). `apply` prunes only when git's own prunable set (directory gone, or its `.git` file missing) equals exactly the paths validated as `PRUNE-REF` in that run (otherwise nothing is pruned), and first pins a detached HEAD under `refs/archive/prune/` so its commits survive.
 - Delete a branch, stash or remote ref.
 - Act on a plan older than the current session without re-planning; `apply` re-audits anyway and refuses on drift.
 - Push without `--push`, or force-push at all.

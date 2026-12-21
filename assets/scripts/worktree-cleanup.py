@@ -74,7 +74,7 @@ def run_audit(script, args):
     try:
         return json.loads(p.stdout), p.stderr
     except ValueError:
-        sys.exit("worktree-cleanup: audit produced no JSON (exit %d): %s" % (p.returncode, p.stderr[:300]))
+        raise RuntimeError("audit produced no JSON (exit %d): %s" % (p.returncode, p.stderr[:300]))
 
 
 def tilde(path):
@@ -211,8 +211,9 @@ GIT = ["git", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]
 
 
 def git(args, cwd, ok=(0,)):
-    p = subprocess.run(GIT + args, cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL,
-                       env=dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C"))
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")}
+    env.update(GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    p = subprocess.run(GIT + args, cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=900)
     if p.returncode not in ok:
         raise RuntimeError("git %s: %s" % (" ".join(args[:2]), p.stderr.decode("utf-8", "replace").strip()[:200]))
     return p.stdout
@@ -227,7 +228,9 @@ def sha256(path):
 
 
 def slugify(path):
-    s = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.basename(path.rstrip("/"))).strip("-")
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.basename(path.rstrip("/")))
+    s = re.sub(r"\.{2,}", ".", s).strip("-.")  # valid inside a ref name: no leading dot, no ".."
+    s = re.sub(r"\.lock$", "-lock", s)
     return s or "worktree"
 
 
@@ -253,6 +256,8 @@ def file_digest(path):
     if stat.S_ISLNK(st.st_mode):
         return "L:" + os.readlink(path)
     if stat.S_ISREG(st.st_mode):
+        if st.st_nlink > 1:
+            raise RuntimeError("%s is hardlinked (%d links); archive it by hand" % (path, st.st_nlink))
         return sha256(path)
     raise RuntimeError("%s is not a regular file or symlink (nested repo, fifo, socket?); archive it by hand" % path)
 
@@ -265,6 +270,23 @@ def unsafe_reason(audit, wt):
     for line in git(["ls-files", "-v", "-z"], wt).split(b"\0"):
         if line[:2] in (b"h ", b"S ", b"s "):
             return "has assume-unchanged/skip-worktree files that git status and diff cannot see"
+    return None
+
+
+def check_cap(audit, wt, cap_bytes):
+    """Reasons an untracked+ignored set cannot be archived, found with lstat only (no hashing)."""
+    total = 0
+    for rel in untracked_set(audit, wt):
+        if rel.endswith("/"):
+            return "contains a nested repository or directory entry (%s); archive by hand" % rel
+        st = os.lstat(os.path.join(wt, rel))
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+            return "contains a special file (%s); archive by hand" % rel
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            return "contains a hardlinked file (%s); archive by hand" % rel
+        total += st.st_size
+    if total > cap_bytes:
+        return "untracked+ignored files total %d MiB, over the %d MiB archive cap" % (total >> 20, cap_bytes >> 20)
     return None
 
 
@@ -289,16 +311,7 @@ def plan_review_reason(audit, row, cap_bytes):
         if reason:
             return reason
         if row["action"] == "ARCHIVE":
-            total = 0
-            for rel in untracked_set(audit, wt):
-                if rel.endswith("/"):
-                    return "contains a nested repository or directory entry (%s); archive by hand" % rel
-                st = os.lstat(os.path.join(wt, rel))
-                if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
-                    return "contains a special file (%s); archive by hand" % rel
-                total += st.st_size
-            if total > cap_bytes:
-                return "untracked+ignored files total %d MiB, over the %d MiB archive cap" % (total >> 20, cap_bytes >> 20)
+            return check_cap(audit, wt, cap_bytes)
     except (RuntimeError, OSError) as e:
         return "could not inspect: %s" % e
     return None
@@ -306,7 +319,7 @@ def plan_review_reason(audit, row, cap_bytes):
 
 def archive_worktree(audit, f, repo, dest, cap_bytes, snap, ref):
     """Write bundle/patch/tarball for one worktree and verify them against `snap`."""
-    wt, head = f["path"], f["head"]
+    wt, head = f["path"], snap["head"]
     os.makedirs(dest, mode=0o700, exist_ok=False)
     man = {"path": wt, "branch": f.get("branch"), "head": head, "files": {}}
     if f["needs"] and any(n.startswith("commits") for n in f["needs"]):
@@ -319,12 +332,10 @@ def archive_worktree(audit, f, repo, dest, cap_bytes, snap, ref):
         git(["bundle", "verify", bundle], wt)
         man["files"]["head.bundle"] = sha256(bundle)
         man["ref"] = ref
-    if f["tracked_dirty"]:
+    if snap["patch_bytes"]:  # keyed on what the snapshot saw, not on the (older) audit's counts
         patch = os.path.join(dest, "tracked.patch")
         with open(patch, "wb") as fh:
             fh.write(snap["patch_bytes"])
-        if os.path.getsize(patch) == 0:
-            raise RuntimeError("tracked edits reported but patch is empty")
         man["files"]["tracked.patch"] = sha256(patch)
     files = sorted(snap["files"])
     if files:
@@ -343,8 +354,9 @@ def archive_worktree(audit, f, repo, dest, cap_bytes, snap, ref):
                 if m.issym():
                     got[m.name] = "L:" + m.linkname
                 elif m.isreg():
-                    h = hashlib.sha256()
-                    h.update(tf.extractfile(m).read())
+                    h, src = hashlib.sha256(), tf.extractfile(m)
+                    for chunk in iter(lambda: src.read(1 << 20), b""):
+                        h.update(chunk)
                     got[m.name] = h.hexdigest()
                 else:
                     raise RuntimeError("tarball member %s is not a file or symlink" % m.name)
@@ -375,16 +387,20 @@ def vault_note(vault_dir, f, repo, man, dest, pushed, today, tag):
 
 
 def prune_exact(audit, repo, validated, today):
-    """`git worktree prune` drops EVERY missing, unlocked entry. Run it only when that set equals
-    the set of paths validated as PRUNE-REF in this run. A detached HEAD that no ref reaches is
+    """`git worktree prune` drops EVERY entry git calls prunable (directory gone, or its .git file
+    missing/pointing elsewhere), not only the ones this run looked at. Run it only when that set
+    equals the set validated as PRUNE-REF in this run. A detached HEAD that no ref reaches is
     pinned under refs/archive/prune/ first, because pruning deletes the admin dir holding it."""
-    raw = git(["worktree", "list", "--porcelain", "-z"], repo)
-    missing = [e for e in audit.parse_porcelain(raw)[1:] if not os.path.isdir(e["path"]) and not e["locked"]]
-    got = {os.path.realpath(e["path"]) for e in missing}
+    ver = re.search(r"(\d+)\.(\d+)", git(["--version"], repo).decode())
+    if not ver or (int(ver.group(1)), int(ver.group(2))) < (2, 31):
+        raise RuntimeError("git older than 2.31 cannot list prunable entries; prune by hand")
+    ents = audit.parse_porcelain(git(["worktree", "list", "--porcelain", "-z"], repo))[1:]
+    prunable = [e for e in ents if e["prunable"] and not e["locked"]]
+    got = {os.path.realpath(e["path"]) for e in prunable}
     if got != validated:
         raise RuntimeError("git worktree prune would drop %s; it must match exactly the validated set, so nothing was pruned"
                            % (", ".join(sorted(got ^ validated)) or "a different set"))
-    for e in missing:
+    for e in prunable:
         if e["head"] and (e["detached"] or not e["branch"]):
             git(["update-ref", "refs/archive/prune/%s-%s" % (slugify(e["path"]), e["head"][:10]), e["head"]], repo)
     git(["worktree", "prune"], repo)
@@ -444,38 +460,50 @@ def cmd_apply(a):
             if reason:
                 raise RuntimeError(reason)
             fresh["_base"] = next(r for r in rep["repos"] if os.path.realpath(r["path"]) == os.path.realpath(repo)).get("default_base")
-            force, pushed, note, dest = False, False, None, None
+            force, pushed, note, dest, man = False, False, None, None, None
+            # The audit is seconds old by now. Everything below keys on a snapshot taken AFTER it, and
+            # HEAD must still be the audited commit, so a change made in the meantime is archived or refused.
+            if row["action"] == "ARCHIVE":
+                why = check_cap(audit, key, cap)
+                if why:
+                    raise RuntimeError(why)
+            before = snapshot(audit, key)
+            if before["head"] != fresh["head"]:
+                raise RuntimeError("HEAD moved after the audit; re-plan")
+            if row["action"] == "REMOVE" and (before["patch_bytes"] or before["files"]):
+                raise RuntimeError("no longer clean (tracked or untracked/ignored files appeared); re-plan")
             if row["action"] == "ARCHIVE":
                 tag = hashlib.sha1(key.encode("utf-8", "surrogateescape")).hexdigest()[:8]
-                dest = os.path.join(archive_root, slugify(repo), "%s-%s-%s" % (today, slugify(key), tag))
-                ref = "refs/archive/worktree/%s-%s-%s" % (slugify(key), today, tag)
-                before = snapshot(audit, key)
+                stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%H%M%S")
+                dest = os.path.join(archive_root, slugify(repo), "%s-%s-%s-%s" % (today, stamp, slugify(key), tag))
+                ref = "refs/archive/worktree/%s-%s-%s-%s" % (slugify(key), today, stamp, tag)
                 man, files = archive_worktree(audit, fresh, repo, dest, cap, before, ref)
                 if a.push and fresh.get("branch") and any(n.startswith("commits") for n in fresh["needs"]):
                     git(["push", "origin", "refs/heads/%s:refs/heads/%s" % (fresh["branch"], fresh["branch"])], repo)
                     pushed = True
-                # Re-verify immediately before removal. `--force` discards everything git considers
-                # dirty, so any drift since the snapshot (edits, new commit, new files) or a process
-                # that has appeared means something un-archived would be lost: stop, keep the archive.
-                after = snapshot(audit, key)
-                if not same_snapshot(before, after):
-                    raise RuntimeError("worktree changed while archiving; nothing removed, archive kept at %s" % dest)
-                if not idle(audit, key):
-                    raise RuntimeError("a process now has its cwd here; nothing removed, archive kept at %s" % dest)
-                note = vault_note(vault_dir, fresh, repo, man, dest, pushed, today, tag)
-                force = bool(fresh["tracked_dirty"] or files)
+                force = bool(before["patch_bytes"] or files)
+            # Re-verify immediately before removal. `--force` discards everything git considers dirty
+            # (and a plain remove still deletes ignored files), so any drift since the snapshot, or a
+            # process that has appeared, would lose something un-archived: stop, keep any archive.
+            after = snapshot(audit, key)
+            if not same_snapshot(before, after):
+                raise RuntimeError("worktree changed while archiving; nothing removed%s" % (", archive kept at %s" % dest if dest else ""))
+            if not idle(audit, key):
+                raise RuntimeError("a process now has its cwd here; nothing removed%s" % (", archive kept at %s" % dest if dest else ""))
             git(["worktree", "remove"] + (["--force"] if force else []) + [key], repo)
+            if man is not None:
+                note = vault_note(vault_dir, fresh, repo, man, dest, pushed, today, "%s-%s" % (stamp, tag))
             print("%-8s %s%s%s" % ("ARCHIVED" if note else "REMOVED", tilde(key),
                                    (" -> %s" % tilde(dest)) if note else "", ("\n         note: %s" % note) if note else ""))
-        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
-            print("REFUSED  %s: %s" % (tilde(key), e), file=sys.stderr)
+        except Exception as e:  # one bad path must not abort the rest of the batch
+            print("REFUSED  %s: %s: %s" % (tilde(key), type(e).__name__, e) if not isinstance(e, RuntimeError) else "REFUSED  %s: %s" % (tilde(key), e), file=sys.stderr)
             status = 1
     for repo, validated in to_prune.items():
         try:
             prune_exact(audit, repo, validated, today)
             for p in sorted(validated):
                 print("PRUNED   %s (metadata only)" % tilde(p))
-        except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        except Exception as e:
             print("REFUSED  prune in %s: %s" % (tilde(repo), e), file=sys.stderr)
             status = 1
     return status

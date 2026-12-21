@@ -10,7 +10,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 export PYTHONDONTWRITEBYTECODE=1
 SUT="$HERE/worktree-cleanup.py"
-EXPECTED_TOTAL=37
+EXPECTED_TOTAL=42
 TMP=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/worktree-cleanup-test.XXXXXX")" && pwd -P)
 trap 'rm -rf "$TMP"' EXIT
 export PATH="$PATH:/usr/sbin"
@@ -28,7 +28,9 @@ mkdir -p "$TMP/proj" "$TMP/arch" "$TMP/vault"
 # Fake gh (no network): every `pr list` answers "no PRs". Origin is a LOCAL bare repo reached through
 # insteadOf, while the configured URL stays a github.com one so the audit derives a slug.
 FAKEBIN="$TMP/fakebin"; mkdir -p "$FAKEBIN"
-printf '#!/bin/sh\necho "[]"\n' > "$FAKEBIN/gh"; chmod +x "$FAKEBIN/gh"
+# GH_HOOK (a shell snippet) runs during `gh`, i.e. inside apply's fresh audit: it simulates a change
+# made after the plan and after the audit started.
+printf '#!/bin/sh\n[ -n "${GH_HOOK:-}" ] && sh -c "$GH_HOOK"\necho "[]"\n' > "$FAKEBIN/gh"; chmod +x "$FAKEBIN/gh"
 # Fake lsof (not installed on every CI image, and a real process cannot be pinned deterministically):
 # prints $FAKE_LSOF_FILE verbatim as `n<cwd>` lines; exit 0 with no output means "nothing is busy".
 printf '#!/bin/sh\n[ -n "${FAKE_LSOF_FILE:-}" ] && cat "$FAKE_LSOF_FILE"\nexit 0\n' > "$FAKEBIN/lsof"; chmod +x "$FAKEBIN/lsof"
@@ -212,6 +214,37 @@ t = open(p).read(); print(t.count("\n---\n") , "owner: evil" in t.split("\n---\n
 PY
 )
 check "vault note neutralises hostile names" "[ \"$inj\" = '1 False' ]"
+
+
+# ---- cases from the delta review ----------------------------------------------------------------
+# a tracked edit made DURING apply's fresh audit is archived (patch written from the snapshot), not lost
+git -C "$REPO" worktree add -q -b n-late "$TMP/proj/app-n" main; age "$TMP/proj/app-n"
+( cd "$TMP/proj/app-n" && echo u > untracked-n.txt )
+replan
+GH_HOOK="echo LATE-EDIT >> $TMP/proj/app-n/f.txt" apply_one "$TMP/proj/app-n" >/dev/null; rc=$?
+check "late tracked edit is archived, not lost" "[ $rc -eq 0 ] && grep -rq LATE-EDIT $TMP/arch/app/*app-n*/tracked.patch"
+
+# a REMOVE row that gains an ignored file during apply is refused (plain remove deletes ignored files)
+git -C "$REPO" worktree add -q -b o-late "$TMP/proj/app-o" main; age "$TMP/proj/app-o"
+replan
+check "app-o planned REMOVE" "[ \"\$(act app-o action)\" = REMOVE ]"
+out=$(GH_HOOK="echo secret > $TMP/proj/app-o/late.log" apply_one "$TMP/proj/app-o"); rc=$?
+check "REMOVE row that gained a file is refused" "[ $rc -eq 1 ] && [ -f $TMP/proj/app-o/late.log ]"
+
+# prune must not drop a worktree whose directory exists but whose .git file is gone
+git -C "$REPO" worktree add -q -b p-gone "$TMP/proj/app-p" main
+git -C "$REPO" worktree add -q -b q-nogit "$TMP/proj/app-q" main
+rm -rf "$TMP/proj/app-p"; rm -f "$TMP/proj/app-q/.git"
+replan
+out=$(apply_one "$TMP/proj/app-p"); rc=$?
+check "prune refused when git would also drop a .git-less worktree" "[ $rc -eq 1 ] && git -C $REPO worktree list | grep -q app-q"
+git -C "$REPO" worktree prune >/dev/null 2>&1
+
+# hardlinked untracked files go to REVIEW
+git -C "$REPO" worktree add -q -b r-hard "$TMP/proj/app-r" main; age "$TMP/proj/app-r"
+( cd "$TMP/proj/app-r" && echo h > h1.txt && ln h1.txt h2.txt )
+replan
+check "hardlinked untracked files are REVIEW" "[ \"\$(act app-r action)\" = REVIEW ]"
 
 TOTAL=$((PASS+FAIL))
 echo "worktree-cleanup.test: $PASS passed, $FAIL failed (of $TOTAL)"
