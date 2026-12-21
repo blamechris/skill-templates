@@ -10,7 +10,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 export PYTHONDONTWRITEBYTECODE=1
 SUT="$HERE/worktree-cleanup.py"
-EXPECTED_TOTAL=52
+EXPECTED_TOTAL=59
 TMP=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/worktree-cleanup-test.XXXXXX")" && pwd -P)
 trap 'rm -rf "$TMP"' EXIT
 export PATH="$PATH:/usr/sbin"
@@ -34,7 +34,13 @@ cat > "$FAKEBIN/gh" <<'GH'
 #!/bin/sh
 [ -n "${GH_HOOK:-}" ] && sh -c "$GH_HOOK"
 case "$1" in
-  api) [ "${GH_API_FAIL:-}" = 1 ] && { echo "boom" >&2; exit 1; }; echo "${GH_PROTECTED_OUT:-false}" ;;
+  api) [ -n "${GH_API_SLEEP:-}" ] && sleep "$GH_API_SLEEP"
+       case "$2" in
+         repos/o/app) [ "${GH_REPO_FAIL:-}" = 1 ] && { echo "HTTP 404 Not Found" >&2; exit 1; }; echo 123 ;;
+         *) [ "${GH_API_FAIL:-}" = 1 ] && { echo "boom" >&2; exit 1; }
+            [ "${GH_API_404:-}" = 1 ] && { echo "HTTP 404 Not Found" >&2; exit 1; }
+            echo "${GH_PROTECTED_OUT:-false}" ;;
+       esac ;;
   *) echo "${GH_PR_JSON:-[]}" ;;
 esac
 GH
@@ -289,13 +295,48 @@ check "unmerged (archived) branch kept" "branch_exists b-work"
 git -C "$REPO" worktree add -q -b release/9 "$TMP/proj/app-w" main; age "$TMP/proj/app-w"
 replan
 apply_one "$TMP/proj/app-w" >/dev/null
-check "release/* branch kept by name rule" "branch_exists release/9"
+check "release/* branch kept by name rule, worktree removed" "branch_exists release/9 && [ ! -d $TMP/proj/app-w ]"
 
 # nothing is deleted when the record cannot be written (vault dir is a file)
 mkwt x-norec x; replan
 : > "$TMP/notadir"
 python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-x" --archive-dir "$TMP/arch" --vault-dir "$TMP/notadir" "${AUD[@]}" --yes >/dev/null 2>&1; rc=$?
-check "unwritable record: branch not deleted" "branch_exists x-norec && [ $rc -ne 0 ]"
+check "unwritable record: branch not deleted, worktree already gone" "branch_exists x-norec && [ $rc -ne 0 ] && [ ! -d $TMP/proj/app-x ]"
+
+
+# ---- review round for the branch feature -----------------------------------------------------------
+# gh timing out in the branch proof must not lose the archive note or the success line
+git -C "$REPO" worktree add -q -b y-arch "$TMP/proj/app-y" main; age "$TMP/proj/app-y"
+( cd "$TMP/proj/app-y" && echo y > y.txt && git add y.txt && git commit -qm y && echo yy > untracked-y.txt )
+( cd "$TMP/proj/app-y" && GIT_COMMITTER_DATE="2020-01-01T00:00:00" git commit -q --amend --no-edit --date=2020-01-01T00:00:00 )
+replan
+out=$(WORKTREE_CLEANUP_GH_TIMEOUT=1 GH_API_SLEEP=3 apply_one "$TMP/proj/app-y"); rc=$?
+check "gh timeout: archive still reported, note kept, branch kept" "[ $rc -eq 0 ] && [ ! -d $TMP/proj/app-y ] && ls $TMP/vault/*app-y*.md >/dev/null 2>&1 && branch_exists y-arch && grep -q ARCHIVED <<<\"\$out\""
+
+# 404 from the branch endpoint: unprotected only if the repo itself is visible to the token
+mkwt p404 e1; mkwt p404b e2; replan
+GH_API_404=1 apply_one "$TMP/proj/app-e1" >/dev/null
+check "404 with a visible repo: branch deleted" "! branch_exists p404"
+GH_API_404=1 GH_REPO_FAIL=1 apply_one "$TMP/proj/app-e2" >/dev/null
+check "404 with an invisible repo: branch kept" "branch_exists p404b"
+
+# names with characters a sanitiser would mangle are recorded exactly and restorable
+git -C "$REPO" worktree add -q -b 'fix#12' "$TMP/proj/app-odd" main; age "$TMP/proj/app-odd"; replan
+apply_one "$TMP/proj/app-odd" >/dev/null
+ODD_TIP=$(grep -h "fix#12" $TMP/vault/*branches-deleted.md | sed -n 's/.* \([0-9a-f]\{40\}\) .*/\1/p' | head -1)
+check "odd branch name deleted" "! branch_exists 'fix#12'"
+bash -c "$(grep -h "fix#12" $TMP/vault/*branches-deleted.md | sed 's/   # .*//' )" 2>/dev/null
+check "recorded restore command brings the odd name back" "branch_exists 'fix#12' && [ \"\$(git -C $REPO rev-parse 'fix#12')\" = \"\$ODD_TIP\" ]"
+
+# a real merged branch WITH commits (tip != base before the merge) is deleted by the ancestor proof
+git -C "$REPO" worktree add -q -b z-ff "$TMP/proj/app-z" main; age "$TMP/proj/app-z"
+( cd "$TMP/proj/app-z" && echo z > z.txt && git add z.txt && git commit -qm z )
+( cd "$TMP/proj/app-z" && GIT_COMMITTER_DATE="2020-01-01T00:00:00" git commit -q --amend --no-edit --date=2020-01-01T00:00:00 )
+git -C "$REPO" merge -q --ff-only z-ff && git -C "$REPO" update-ref refs/remotes/origin/main main
+replan
+check "ff-merged worktree with commits planned REMOVE" "[ \"\$(act app-z action)\" = REMOVE ]"
+apply_one "$TMP/proj/app-z" >/dev/null
+check "ancestor-proof branch with commits deleted" "! branch_exists z-ff && [ ! -d $TMP/proj/app-z ]"
 
 TOTAL=$((PASS+FAIL))
 echo "worktree-cleanup.test: $PASS passed, $FAIL failed (of $TOTAL)"

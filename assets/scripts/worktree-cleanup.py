@@ -56,6 +56,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -426,6 +427,12 @@ def idle(audit, wt):
 PROTECTED_NAME = re.compile(r"^(main|master|develop|development|trunk|stable|production|release([/-].*)?|hotfix([/-].*)?)$")
 
 
+def gh_api(args):
+    return subprocess.run(["gh", "api"] + args, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                          timeout=int(os.environ.get("WORKTREE_CLEANUP_GH_TIMEOUT", "60")),
+                          env=dict(os.environ, GH_PROMPT_DISABLED="1"))
+
+
 def gh_protected(audit, repo, branch):
     """True/False when GitHub answers, None when it cannot (treated as protected)."""
     slug = audit.gh_slug(repo)
@@ -433,13 +440,12 @@ def gh_protected(audit, repo, branch):
         return False  # not a GitHub remote: only the name rules apply
     if not shutil.which("gh"):
         return None
-    p = subprocess.run(["gh", "api", "repos/%s/branches/%s" % (slug, urllib.parse.quote(branch, safe="")), "--jq", ".protected"],
-                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
-                       env=dict(os.environ, GH_PROMPT_DISABLED="1"))
+    p = gh_api(["repos/%s/branches/%s" % (slug, urllib.parse.quote(branch, safe="")), "--jq", ".protected"])
     if p.returncode == 0:
         return p.stdout.strip() == "true"
     if "404" in p.stderr or "Not Found" in p.stderr:
-        return False  # no such branch on the remote, so nothing there to be protected
+        # 404 also means "repo not visible to this token". Only believe "no such branch" if the repo itself is visible.
+        return False if gh_api(["repos/%s" % slug, "--jq", ".id"]).returncode == 0 else None
     return None
 
 
@@ -453,42 +459,59 @@ def merged_proof(audit, repo, fresh, base):
         return None, "branch ref is gone"
     if tip != fresh["head"]:
         return None, "branch tip differs from the removed worktree's HEAD"
-    default = (base or "").rsplit("/", 1)[-1]
+    pref = "refs/remotes/origin/"
+    default = (base or "")[len(pref):] if (base or "").startswith(pref) else (base or "").rsplit("/", 1)[-1]
     if b == default or PROTECTED_NAME.match(b):
         return None, "default or protected name"
     cur = git(["symbolic-ref", "-q", "--short", "HEAD"], repo, ok=(0, 1)).decode().strip()
     if b == cur:
         return None, "checked out in the main checkout"
-    prot = gh_protected(audit, repo, b)
-    if prot is None or prot:
-        return None, "protected (or protection could not be checked)"
+    reason = None
     if base:
         rc = subprocess.run(GIT + ["merge-base", "--is-ancestor", tip, base], cwd=repo, capture_output=True,
                             stdin=subprocess.DEVNULL).returncode
         if rc == 0:
-            return "ancestor of %s" % base, tip
-    if fresh.get("merged_pr_head"):
-        return "merged PR whose head equals the tip", tip
-    return None, "not proven merged"
+            reason = "ancestor of %s" % base
+    if reason is None and fresh.get("merged_pr_head"):
+        reason = "merged PR whose head equals the tip"
+    if reason is None:
+        return None, "not proven merged"
+    prot = gh_protected(audit, repo, b)  # one network call, only for branches already proven merged
+    if prot is None or prot:
+        return None, "protected (or protection could not be checked)"
+    return reason, tip
 
 
-def delete_branches(vault_dir, candidates, today, stamp):
+def safe_proof(audit, repo, fresh, base):
+    """merged_proof must never turn a finished removal into a REFUSED line, or lose its notes."""
+    try:
+        return merged_proof(audit, repo, fresh, base)
+    except Exception as e:
+        return None, "proof error: %s: %s" % (type(e).__name__, e)
+
+
+def delete_branches(audit, vault_dir, candidates, today, stamp):
     """Record every (branch, tip) in one vault note FIRST, then delete each ref only if its tip
-    is still the recorded one (update-ref with an old value is atomic). Returns (deleted, refused)."""
+    is still the recorded one (update-ref with an old value is atomic). The note stores each
+    name losslessly as a ready-to-run, shell-quoted restore command."""
     os.makedirs(vault_dir, exist_ok=True)
     p = os.path.join(vault_dir, "%s-%s-branches-deleted.md" % (today, stamp))
     lines = ["---", "type: worktree-branches-deleted", "date: %s" % today, 'scope: "fleet"', "---",
              "# Local branches deleted with their merged worktrees", "",
-             "Restore one with `git -C <repo> branch <branch> <tip>` (objects stay until git gc; a merged PR's head is also kept by GitHub as `refs/pull/<n>/head`).", "",
-             "| Repo | Branch | Tip | Proof |", "|---|---|---|---|"]
+             "Each line restores one branch (objects stay until git gc; a merged PR's head is also kept by GitHub as `refs/pull/<n>/head`).",
+             "", "```sh"]
     for c in candidates:
-        lines.append("| %s | `%s` | `%s` | %s |" % (safe_text(tilde(c["repo"])), safe_text(c["branch"]), c["tip"], c["proof"]))
+        lines.append("git -C %s branch -- %s %s   # %s" % (shlex.quote(c["repo"]), shlex.quote(c["branch"]), c["tip"], c["proof"]))
+    lines.append("```")
     fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)  # failure here: nothing is deleted
     with os.fdopen(fd, "w") as fh:
         fh.write("\n".join(lines) + "\n")
     deleted, refused = [], []
     for c in candidates:
         try:
+            ents = audit.parse_porcelain(git(["worktree", "list", "--porcelain", "-z"], c["repo"]))
+            if any(e["branch"] == c["branch"] for e in ents):
+                raise RuntimeError("still checked out in a worktree; kept")
             git(["update-ref", "-d", "refs/heads/%s" % c["branch"], c["tip"]], c["repo"])
             git(["config", "--remove-section", "branch.%s" % c["branch"]], c["repo"], ok=(0, 1, 128))
             deleted.append(c)
@@ -578,14 +601,14 @@ def cmd_apply(a):
             if not idle(audit, key):
                 raise RuntimeError("a process now has its cwd here; nothing removed%s" % (", archive kept at %s" % dest if dest else ""))
             git(["worktree", "remove"] + (["--force"] if force else []) + [key], repo)
-            if not a.keep_branches:
-                why, tip = merged_proof(audit, repo, fresh, fresh.get("_base"))
-                if why:
-                    branch_candidates.append({"repo": repo, "branch": fresh["branch"], "tip": tip, "proof": why})
-                else:
-                    print("BRANCH-KEPT %s [%s]: %s" % (tilde(repo), fresh.get("branch") or "-", tip))
-            if man is not None:
+            if man is not None:  # the archive note first: nothing below may lose it
                 note = vault_note(vault_dir, fresh, repo, man, dest, pushed, today, "%s-%s" % (stamp, tag))
+            if not a.keep_branches:
+                why, tip = safe_proof(audit, repo, fresh, fresh.get("_base"))
+                if why and not any(c["repo"] == repo and c["branch"] == fresh["branch"] for c in branch_candidates):
+                    branch_candidates.append({"repo": repo, "branch": fresh["branch"], "tip": tip, "proof": why})
+                elif not why:
+                    print("BRANCH-KEPT %s [%s]: %s" % (tilde(repo), fresh.get("branch") or "-", tip))
             print("%-8s %s%s%s" % ("ARCHIVED" if note else "REMOVED", tilde(key),
                                    (" -> %s" % tilde(dest)) if note else "", ("\n         note: %s" % note) if note else ""))
         except Exception as e:  # one bad path must not abort the rest of the batch
@@ -594,12 +617,11 @@ def cmd_apply(a):
     if branch_candidates:
         try:
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%H%M%S")
-            note, deleted, refused = delete_branches(vault_dir, branch_candidates, today, stamp)
+            note, deleted, refused = delete_branches(audit, vault_dir, branch_candidates, today, stamp)
             for c in deleted:
                 print("BRANCH-DELETED %s [%s] tip %s (%s)" % (tilde(c["repo"]), c["branch"], c["tip"][:10], c["proof"]))
             for c, why in refused:
-                print("REFUSED  branch %s in %s: %s" % (c["branch"], tilde(c["repo"]), why), file=sys.stderr)
-                status = 1
+                print("BRANCH-KEPT %s [%s]: %s" % (tilde(c["repo"]), c["branch"], why))
             print("         branch note: %s" % note)
         except Exception as e:
             print("REFUSED  branch deletion (record could not be written, nothing deleted): %s" % e, file=sys.stderr)
