@@ -29,6 +29,9 @@ mkdir -p "$TMP/proj" "$TMP/arch" "$TMP/vault"
 # insteadOf, while the configured URL stays a github.com one so the audit derives a slug.
 FAKEBIN="$TMP/fakebin"; mkdir -p "$FAKEBIN"
 printf '#!/bin/sh\necho "[]"\n' > "$FAKEBIN/gh"; chmod +x "$FAKEBIN/gh"
+# Fake lsof (not installed on every CI image, and a real process cannot be pinned deterministically):
+# prints $FAKE_LSOF_FILE verbatim as `n<cwd>` lines; exit 0 with no output means "nothing is busy".
+printf '#!/bin/sh\n[ -n "${FAKE_LSOF_FILE:-}" ] && cat "$FAKE_LSOF_FILE"\nexit 0\n' > "$FAKEBIN/lsof"; chmod +x "$FAKEBIN/lsof"
 export PATH="$FAKEBIN:$PATH"
 git init -q --bare -b main "$TMP/bare.git"
 git init -q -b main "$REPO"
@@ -69,7 +72,7 @@ check "E is PRUNE-REF" "[ \"\$(act app-e action)\" = PRUNE-REF ]"
 check "A and C tagged duplicate" "[[ \"\$(act app-a tags)\" == *duplicate* && \"\$(act app-c tags)\" == *duplicate* ]]"
 check "plan lists sizes" "[ \"\$(act app-b size_kb)\" != None ]"
 check "plan changed nothing" "[ -d $TMP/proj/app-a ] && [ -d $TMP/proj/app-b ]"
-check "plan file is mode 600" "[ \"\$(stat -f %Lp $PLAN 2>/dev/null || stat -c %a $PLAN)\" = 600 ]"
+check "plan file is mode 600" "[ \"\$(stat -c %a $PLAN 2>/dev/null || stat -f %Lp $PLAN)\" = 600 ]"
 
 # apply without --yes is a dry run
 python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-a" "${AUD[@]}" >/dev/null 2>&1; rc=$?
@@ -79,14 +82,13 @@ check "apply without --yes refuses (exit 2)" "[ $rc -eq 2 ] && [ -d $TMP/proj/ap
 python3 -I "$SUT" apply --plan "$PLAN" --path "$REPO" --archive-dir "$TMP/arch" --vault-dir "$TMP/vault" "${AUD[@]}" --yes >/dev/null 2>&1; rc=$?
 check "main checkout refused" "[ $rc -eq 1 ] && [ -d $REPO/.git ]"
 
-# a process with its cwd in the worktree is skipped even if the plan would allow it
-( cd "$TMP/proj/app-d" && exec sleep 30 ) & SLEEPER=$!
-sleep 1
+# a worktree some process has its cwd in is skipped (fake lsof reports it)
+export FAKE_LSOF_FILE="$TMP/lsof.out"; echo "n$TMP/proj/app-d" > "$FAKE_LSOF_FILE"
 python3 -I "$SUT" plan --root "$TMP/proj" "${AUD[@]}" --out "$PLAN" >/dev/null 2>&1
 check "busy worktree planned KEEP" "[ \"\$(act app-d action)\" = KEEP ]"
 python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-d" --archive-dir "$TMP/arch" --vault-dir "$TMP/vault" "${AUD[@]}" --yes >/dev/null 2>&1; rc=$?
 check "busy worktree refused by apply" "[ $rc -eq 1 ] && [ -d $TMP/proj/app-d ]"
-kill $SLEEPER 2>/dev/null
+rm -f "$FAKE_LSOF_FILE"; unset FAKE_LSOF_FILE
 
 # REMOVE (A)
 python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-a" --archive-dir "$TMP/arch" --vault-dir "$TMP/vault" "${AUD[@]}" --yes >/dev/null 2>&1; rc=$?
