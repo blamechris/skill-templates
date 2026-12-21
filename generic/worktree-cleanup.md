@@ -30,7 +30,7 @@ cp assets/scripts/worktree-audit.py assets/scripts/worktree-cleanup.py ~/.claude
 ### 1. Plan (read-only)
 
 ```bash
-python3 ~/.claude/scripts/worktree-cleanup.py plan --out /tmp/worktree-plan.json
+python3 ~/.claude/scripts/worktree-cleanup.py plan --out ~/.claude/state/worktree-plan.json
 ```
 
 The script runs `worktree-audit.py` with `/usr/sbin` on `PATH` (macOS keeps `lsof` there; without it every worktree is "liveness unknown" and nothing can be acted on) and turns each record into one action:
@@ -40,7 +40,7 @@ The script runs `worktree-audit.py` with `/usr/sbin` on `PATH` (macOS keeps `lso
 | `REMOVE` | Clean, and HEAD is already in the default branch, a live remote branch or a merged PR. |
 | `ARCHIVE` | Has unmerged commits, tracked edits, untracked files or ignored non-rebuildable files. Preserved first, removed only if preservation verifies. |
 | `PRUNE-REF` | Directory is gone, git still lists it. Metadata-only prune. |
-| `REVIEW` | A human decides: dangling `.git` files, dated leftovers, unreadable facts, or an ignored set too large to archive. Never acted on by `apply`. |
+| `REVIEW` | A human decides: dangling `.git` files, dated leftovers, unreadable facts, submodules, assume-unchanged/skip-worktree files (invisible to `git status`), nested repos or special files among the untracked set, or an untracked+ignored set over the archive cap. Never acted on by `apply`. |
 | `KEEP` | In use, liveness unknown, locked, open PR, named in a session seed, or created in the last 24h with unpreserved work. |
 
 Rows are tagged `merged`, `stale`, `duplicate` (several worktrees of one repo at the same HEAD) and `orphan`/`unreadable`.
@@ -57,11 +57,11 @@ Present a short table: action, repo, path, branch, tags, size, reason — groupe
 
 ### 4. Preservation guarantees (what `apply` will do, so the user can judge the plan)
 
-For each `ARCHIVE` row `apply` writes, outside any worktree (`~/.claude/worktree-archive/<repo>/<date>-<slug>/`, mode 0700, local only):
+For each `ARCHIVE` row `apply` writes, outside any worktree (`~/.claude/worktree-archive/<repo>/<date>-<slug>-<hash>/`, mode 0700, local only; `apply` refuses an archive or vault dir inside any worktree or repo of the plan):
 
-- `head.bundle` — a `git bundle` of unpreserved commits, verified, plus a local ref `refs/archive/worktree/<slug>` so the commits stay reachable;
+- `head.bundle` — a `git bundle` of unpreserved commits, verified, plus a local ref `refs/archive/worktree/<slug>-<date>-<hash>` so the commits stay reachable;
 - `tracked.patch` — `git diff HEAD --binary` for staged and unstaged edits;
-- `files.tgz` — untracked and ignored non-rebuildable files (size-capped, default 500 MiB; over the cap the worktree is refused, not trimmed);
+- `files.tgz` — untracked and ignored non-rebuildable files (size-capped, default 500 MiB; over the cap the worktree is `REVIEW`, not trimmed), checked member-by-member against the files on disk;
 - `manifest.json` — sha256 of each file.
 
 Branches are never deleted. `--push` additionally pushes the branch to `origin`.
@@ -69,16 +69,16 @@ Branches are never deleted. `--push` additionally pushes the branch to `origin`.
 ### 5. Apply (only on an explicit yes)
 
 1. Ask the user which rows to act on, naming them (use the host question UI). "Clean everything" is not an answer: list the paths. The user may approve a whole action class only after seeing its exact rows in this turn.
-2. **Skip any worktree with a running process.** `apply` re-audits each repo fresh and refuses unless liveness is *known* idle (no process has its cwd inside). Also check by hand for anything `lsof` cannot see (an editor window, a dev server rooted elsewhere) when the plan flags a recently modified tree. Skipped paths are reported, not retried.
+2. **Skip any worktree with a running process.** `apply` re-audits each repo fresh and refuses unless liveness is *known* idle (no process has its cwd inside; checked at start and again just before removal). Also check by hand for anything `lsof` cannot see (an editor window, a dev server rooted elsewhere) when the plan flags a recently modified tree. Skipped paths are reported, not retried.
 3. Run `apply` once with every approved path:
 
    ```bash
-   python3 ~/.claude/scripts/worktree-cleanup.py apply --plan /tmp/worktree-plan.json \
-     --path <abs path> --path <abs path> --yes
+   python3 ~/.claude/scripts/worktree-cleanup.py apply --plan ~/.claude/state/worktree-plan.json \
+     --vault-dir {{CUSTOMIZE: vault records dir}} --path <abs path> --path <abs path> --yes
    ```
 
-   Per path it re-verifies, archives, writes the note, re-lists the untracked set, and only then runs `git worktree remove` (plain, no `--force` unless the untracked set equals what was just archived). A refusal prints the reason and leaves the worktree untouched; nothing is retried with a bigger hammer.
-4. **Vault note per archived worktree.** `apply` writes one short note per `ARCHIVE` row to `{{CUSTOMIZE: vault records dir, e.g. $VAULT/records/worktree-archive}}` (repo, branch, head, what was preserved, where, how to restore, ~10 lines; deliberately not file-by-file). Commit those notes with explicit paths only:
+   Per path it re-audits, snapshots (HEAD, tracked diff, a digest of every untracked/ignored file), archives, verifies the tarball against the snapshot, then **re-snapshots and re-checks liveness immediately before** `git worktree remove`; `--force` is passed only when that second snapshot is identical to the first, because `--force` discards whatever git sees as dirty. Any difference, or a process that appeared meanwhile, stops removal and keeps the archive. A refusal prints the reason and leaves the worktree untouched; nothing is retried with a bigger hammer. A window of a few milliseconds between the final check and the remove remains; it is the reason running processes are checked twice.
+4. **Vault note per archived worktree.** `apply` writes one short note per `ARCHIVE` row to the `--vault-dir` you passed (default: `$WORKTREE_CLEANUP_VAULT_DIR`, else the maintainer vault's records folder; always pass it explicitly on another machine) (repo, branch, head, what was preserved, where, how to restore, ~10 lines; deliberately not file-by-file). Commit those notes with explicit paths only:
 
    ```bash
    git -C <vault> add -- <note path> && git -C <vault> commit -m "docs: worktree archive notes" -- <note path>
@@ -89,14 +89,14 @@ Branches are never deleted. `--push` additionally pushes the branch to `origin`.
 ### 6. Never
 
 - `rm -rf` a worktree, a leftover or an orphan, or run `git worktree remove --force` yourself. Orphans and leftovers have no git facts to verify; hand the user the list.
-- `git worktree prune` directly (it drops every missing entry, including one on an unmounted volume). `apply` prunes only when the prunable set equals the selected set.
+- `git worktree prune` directly (it drops every missing entry, including one on an unmounted volume). `apply` prunes only when git's set of missing, unlocked entries equals exactly the paths validated as `PRUNE-REF` in that run (otherwise nothing is pruned), and first pins a detached HEAD under `refs/archive/prune/` so its commits survive.
 - Delete a branch, stash or remote ref.
 - Act on a plan older than the current session without re-planning; `apply` re-audits anyway and refuses on drift.
 - Push without `--push`, or force-push at all.
 
 ## Notes
 
-- **Dry run is the default and the contract.** A skill invocation that ends after Step 3 changed nothing on disk except `/tmp/worktree-plan.json`.
+- **Dry run is the default and the contract.** A skill invocation that ends after Step 3 changed nothing on disk except the plan file under `~/.claude/state/`.
 - **Unknown is KEEP.** Missing `gh`, an offline remote, no `lsof`, an unreadable seed directory: each makes a worktree KEEP or REVIEW with the reason shown, never "clean".
 - **Duplicates** are only flagged. Removing one copy still needs that copy to be class A/ARCHIVE on its own merits.
 - **Commit the notes, not the archive.** The archive directory can hold secrets from ignored files (`.env`); it stays local and is never committed. The vault note only points at it.

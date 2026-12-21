@@ -3728,6 +3728,13 @@
             "`rm -rf` a worktree, a leftover or an orphan"
           ],
           "note": "Binds the first Never bullet: orphans and leftovers have no git facts to verify, so they are handed to the user, never removed by the agent."
+        },
+        {
+          "label": "skip-running-process",
+          "anyOf": [
+            "\\*\\*Skip any worktree with a running process\\.\\*\\*"
+          ],
+          "note": "Binds the liveness rule the user stated explicitly; the code enforces it but a rewritten skill must still say it."
         }
       ]
     }

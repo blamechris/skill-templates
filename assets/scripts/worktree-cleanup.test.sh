@@ -10,7 +10,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 export PYTHONDONTWRITEBYTECODE=1
 SUT="$HERE/worktree-cleanup.py"
-EXPECTED_TOTAL=24
+EXPECTED_TOTAL=37
 TMP=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/worktree-cleanup-test.XXXXXX")" && pwd -P)
 trap 'rm -rf "$TMP"' EXIT
 export PATH="$PATH:/usr/sbin"
@@ -39,7 +39,7 @@ git init -q -b main "$REPO"
   && git remote add origin https://github.com/o/app.git \
   && git config "url.$TMP/bare.git.insteadOf" https://github.com/o/app.git \
   && git push -q origin main && git fetch -q origin && git remote set-head origin main >/dev/null \
-  && echo '*.log' >> "$(git rev-parse --git-common-dir)/info/exclude" )
+  && echo '*.log' >> "$REPO/.git/info/exclude" )
 
 # A: clean, head == base          -> REMOVE
 git -C "$REPO" worktree add -q -b a-clean "$TMP/proj/app-a" main
@@ -118,6 +118,100 @@ git -C "$REPO" worktree add -q -b f-big "$TMP/proj/app-f" main; age "$TMP/proj/a
 python3 -I "$SUT" plan --root "$TMP/proj" "${AUD[@]}" --out "$PLAN" >/dev/null 2>&1
 python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-f" --archive-dir "$TMP/arch" --vault-dir "$TMP/vault" --max-archive-mb 1 "${AUD[@]}" --yes >/dev/null 2>&1; rc=$?
 check "over-cap archive refused, worktree kept" "[ $rc -eq 1 ] && [ -f $TMP/proj/app-f/big.bin ]"
+
+
+# ---- cases from independent review ------------------------------------------------------------
+apply_one() { python3 -I "$SUT" apply --plan "$PLAN" --path "$1" --archive-dir "${ARCHDIR:-$TMP/arch}" --vault-dir "$TMP/vault" "${AUD[@]}" --yes 2>&1; }
+replan() { python3 -I "$SUT" plan --root "$TMP/proj" "${AUD[@]}" --out "$PLAN" >/dev/null 2>&1; }
+
+# tracked-edit-only worktree: archive completes (needs --force) and removes
+git -C "$REPO" worktree add -q -b h-tracked "$TMP/proj/app-h" main; age "$TMP/proj/app-h"
+( cd "$TMP/proj/app-h" && echo t >> f.txt )
+replan
+check "tracked-only is ARCHIVE" "[ \"\$(act app-h action)\" = ARCHIVE ]"
+apply_one "$TMP/proj/app-h" >/dev/null; rc=$?
+check "tracked-only archive completes" "[ ! -d $TMP/proj/app-h ] && ls $TMP/arch/app/*app-h*/tracked.patch >/dev/null 2>&1"
+
+# drift: lsof reports a process only AFTER the archive was written (3rd call) -> nothing removed, archive kept
+git -C "$REPO" worktree add -q -b i-drift "$TMP/proj/app-i" main; age "$TMP/proj/app-i"
+( cd "$TMP/proj/app-i" && echo u > untracked-i.txt )
+replan
+printf '#!/bin/sh\nn=$(cat "$LSOF_COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$LSOF_COUNT"\n[ "$n" -ge 3 ] && echo "n%s"\nexit 0\n' "$TMP/proj/app-i" > "$FAKEBIN/lsof"
+export LSOF_COUNT="$TMP/lsof.count"; rm -f "$LSOF_COUNT"
+out=$(apply_one "$TMP/proj/app-i"); rc=$?
+check "late-appearing process stops removal" "[ $rc -eq 1 ] && [ -f $TMP/proj/app-i/untracked-i.txt ] && grep -q 'process now has its cwd' <<<\"\$out\""
+printf '#!/bin/sh\n[ -n "${FAKE_LSOF_FILE:-}" ] && cat "$FAKE_LSOF_FILE"\nexit 0\n' > "$FAKEBIN/lsof"; unset LSOF_COUNT
+
+# snapshot comparison sees content drift under the same file names
+drift=$(python3 -I -B - "$SUT" "$TMP/proj/app-i" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("wc", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+audit, _ = m.load_audit()
+a = m.snapshot(audit, sys.argv[2])
+open(sys.argv[2] + "/untracked-i.txt", "w").write("changed after archive")
+b = m.snapshot(audit, sys.argv[2])
+open(sys.argv[2] + "/f.txt", "a").write("tracked drift")
+c = m.snapshot(audit, sys.argv[2])
+print(m.same_snapshot(a, a), m.same_snapshot(a, b), m.same_snapshot(b, c))
+PY
+)
+check "snapshot detects untracked + tracked content drift" "[ \"$drift\" = 'True False False' ]"
+
+# submodule -> REVIEW, and apply refuses even if a stale plan said ARCHIVE
+SUBSRC="$TMP/subsrc"; git init -q -b main "$SUBSRC"; ( cd "$SUBSRC" && echo s > s.txt && git add s.txt && git commit -qm s )
+git -C "$REPO" worktree add -q -b j-sub "$TMP/proj/app-j" main; age "$TMP/proj/app-j"
+( cd "$TMP/proj/app-j" && git -c protocol.file.allow=always submodule add -q "$SUBSRC" sub >/dev/null 2>&1 && git commit -qm addsub && echo x > top-untracked.txt )
+( cd "$TMP/proj/app-j" && GIT_COMMITTER_DATE="2020-01-01T00:00:00" git commit -q --amend --no-edit --date=2020-01-01T00:00:00 )
+replan
+check "submodule worktree is REVIEW" "[ \"\$(act app-j action)\" = REVIEW ]"
+python3 - "$PLAN" "$TMP/proj/app-j" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1]))
+for r in p["rows"]:
+    if r["path"] == sys.argv[2]: r["action"] = "ARCHIVE"
+json.dump(p, open(sys.argv[1], "w"))
+PY
+out=$(apply_one "$TMP/proj/app-j"); rc=$?
+check "submodule worktree refused by apply" "[ $rc -eq 1 ] && [ -d $TMP/proj/app-j/sub ] && grep -q submodule <<<\"\$out\""
+
+# skip-worktree edits are invisible to status/diff -> REVIEW
+git -C "$REPO" worktree add -q -b k-skip "$TMP/proj/app-k" main; age "$TMP/proj/app-k"
+( cd "$TMP/proj/app-k" && git update-index --skip-worktree f.txt && echo hidden >> f.txt )
+replan
+check "skip-worktree worktree is REVIEW" "[ \"\$(act app-k action)\" = REVIEW ]"
+
+# prune: exact-set only, and a detached commit is pinned before pruning
+git -C "$REPO" worktree add -q -b l-gone "$TMP/proj/app-l" main
+git -C "$REPO" worktree add -q --detach "$TMP/proj/app-m" main
+( cd "$TMP/proj/app-m" && echo d > d.txt && git add d.txt && git commit -qm detached-work )
+DET=$(git -C "$TMP/proj/app-m" rev-parse HEAD)
+rm -rf "$TMP/proj/app-l" "$TMP/proj/app-m"
+replan
+out=$(apply_one "$TMP/proj/app-l"); rc=$?
+check "prune refused when it would also drop an unselected entry" "[ $rc -eq 1 ] && git -C $REPO worktree list | grep -q app-l"
+python3 -I "$SUT" apply --plan "$PLAN" --path "$TMP/proj/app-l" --path "$TMP/proj/app-m" --archive-dir "$TMP/arch" --vault-dir "$TMP/vault" "${AUD[@]}" --yes >/dev/null 2>&1; rc=$?
+check "exact-set prune works" "[ $rc -eq 0 ] && ! git -C $REPO worktree list | grep -q 'app-[lm]'"
+check "detached commit pinned by a ref" "git -C $REPO for-each-ref --contains $DET refs/archive/prune | grep -q ."
+
+# output dirs inside a worktree are refused up front
+ARCHDIR="$TMP/proj/app-c/arch" apply_one "$TMP/proj/app-c" >/dev/null; rc=$?
+check "archive dir inside a worktree refused (exit 2)" "[ $rc -eq 2 ] && [ -d $TMP/proj/app-c ]"
+
+# a pre-existing loose-mode plan file is replaced with a 0600 one
+touch "$TMP/loose.json"; chmod 644 "$TMP/loose.json"
+python3 -I "$SUT" plan --root "$TMP/proj" "${AUD[@]}" --out "$TMP/loose.json" >/dev/null 2>&1
+check "plan --out replaces a loose file with mode 600" "[ \"\$(stat -c %a $TMP/loose.json 2>/dev/null || stat -f %Lp $TMP/loose.json)\" = 600 ]"
+
+# vault note frontmatter cannot be injected from a hostile branch name
+inj=$(python3 -I -B - "$SUT" "$TMP/vault" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("wc", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+f = {"path": "/x/wt", "branch": 'a`\nowner: evil', "head": "a" * 40, "needs": ["commits"]}
+p = m.vault_note(sys.argv[2], f, '/r/we"ird\nrepo', {"files": {}}, "/arch", False, "2026-01-01", "abcd1234")
+t = open(p).read(); print(t.count("\n---\n") , "owner: evil" in t.split("\n---\n")[0] or "\nowner: evil" in t)
+PY
+)
+check "vault note neutralises hostile names" "[ \"$inj\" = '1 False' ]"
 
 TOTAL=$((PASS+FAIL))
 echo "worktree-cleanup.test: $PASS passed, $FAIL failed (of $TOTAL)"
