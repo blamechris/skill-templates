@@ -69,7 +69,7 @@ jobs:
       # deleted channel, missing permissions) still fail loudly. Note the
       # cache post-step saves on job success, so relay state persists across
       # tolerated-failure runs — intended (state writes are incremental).
-      - uses: blamechris/repo-relay@3fa58908bfb9e6f69fed5236ddae4ff2180a1d54 # v1.2.0
+      - uses: blamechris/repo-relay@0f126b57dc55fb6f31d3eec7f977d0d2c9fb77f2 # v1.3.0
         if: env.DISCORD_CONFIGURED == 'true'
         with:
           discord_bot_token: ${{ secrets.DISCORD_BOT_TOKEN }}
