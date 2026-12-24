@@ -5,7 +5,9 @@ Experimental counter contract, validated with invented fixtures only. This is no
 Claude accounting, a pricing source, or evidence of complete live Codex coverage.
 """
 import argparse
+import glob
 import json
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -178,6 +180,78 @@ def report(paths):
         "sessions": results,
         "diagnostics": diagnostics,
     }
+
+
+# --- host lookup, shared by usage-checkpoint.py and usage-benchmark-row.py -------------
+# Codex writes $CODEX_HOME/sessions/YYYY/MM/DD/rollout-<local timestamp>-<id>.jsonl, with
+# CODEX_HOME defaulting to ~/.codex. Lookup is by that layout only, never a directory
+# sweep for "the newest", and a name or id matching more than one file is the caller's
+# REFUSE (the same rule the Claude lookup has), never a guess.
+ROLLOUT_NAME = re.compile(r"^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-([A-Za-z0-9_-]{1,128})\.jsonl$")
+
+
+def codex_home():
+    return os.environ.get("CODEX_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".codex")
+
+
+def find_rollouts(session_id, prefix=False):
+    """Rollout files under CODEX_HOME whose id is `session_id` (or starts with it, for a
+    short id when `prefix`). Sorted; empty when there is no sessions dir at all."""
+    root = glob.escape(os.path.join(codex_home(), "sessions"))
+    hits = []
+    for found in glob.glob(os.path.join(root, "*", "*", "*", "rollout-*.jsonl")):
+        match = ROLLOUT_NAME.match(os.path.basename(found))
+        if match and (match.group(1) == session_id or (prefix and match.group(1).startswith(session_id))):
+            hits.append(found)
+    return sorted(hits)
+
+
+def is_rollout(path):
+    """True when the file's first record is a Codex `session_meta`. A Claude transcript
+    never starts with one; an unreadable file is not a rollout."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.strip():
+                    record = json.loads(line)
+                    return isinstance(record, dict) and record.get("type") == "session_meta"
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def time_bounds(path):
+    """(first, last) `timestamp` strings in the file, or (None, None)."""
+    first = last = None
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            stamp = record.get("timestamp") if isinstance(record, dict) else None
+            if isinstance(stamp, str) and stamp:
+                first = first or stamp
+                last = stamp
+    return first, last
+
+
+def measure(path):
+    """The one session in the rollout at `path` as codex_usage.report reads it.
+
+    Raises ValueError (a REFUSE for the callers) when the file cannot be read as exactly
+    one session with a measured cumulative usage; the message carries diagnostic codes
+    only, never record text."""
+    result = report([path])
+    if result["diagnostics"]:
+        codes = sorted({d["code"] for d in result["diagnostics"]})
+        if codes == ["no_measured_usage"]:
+            raise ValueError("Codex rollout %s holds no measured token usage" % path)
+        raise ValueError("Codex rollout %s cannot be measured: %s" % (path, ", ".join(codes)))
+    sessions = result["sessions"]
+    if len(sessions) != 1 or sessions[0]["observed_cumulative_usage"] is None:
+        raise ValueError("Codex rollout %s holds no measured token usage" % path)
+    return sessions[0]
 
 
 def main(argv=None):

@@ -73,6 +73,13 @@ A response the rate card cannot price (unknown model) is left out of the range a
 counted, so the range is then a SUBTOTAL: ` (N unpriced)` follows it and the ratio
 reads `≥`. A subtotal that looks like a total understates a column read across sessions.
 
+CODEX HOSTS (#411): an id matching a Codex rollout under $CODEX_HOME/sessions (default
+~/.codex), or a .jsonl path whose first record is a Codex `session_meta`, prints a row with
+`· host: codex` in the note column, `· work:` from GitHub as for any row, and `n/a` for
+what Codex cannot give here: turns, eff, out, eff/turn, `subagents` and `cost`. Tokens go to
+stderr. An id matching a Claude transcript AND a Codex rollout, or several rollouts, is a
+REFUSE. A Claude row is unchanged.
+
 Which transcript was chosen, and how, is printed to stderr so a wrong pick is
 visible instead of silent.
 
@@ -116,6 +123,7 @@ skill-templates#254, #377.
 import json, glob, math, os, re, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codex_usage
 from usage_accounting import (RATE_CARD_VERSION, Responses, record_problem, price_usage, session_child_files,
                               session_subagent_roots, split_project_dirs, usage_counter)
 from datetime import datetime
@@ -221,6 +229,16 @@ def newest_unambiguous(pattern_id, hits, how):
 PROJECTS_GLOB = glob.escape(os.path.expanduser("~/.claude/projects"))
 
 
+def one_rollout(pattern_id, rollouts):
+    """The single Codex rollout `rollouts` holds. Unlike a recycled Claude worktree, a
+    second file for one Codex id is a resumed or copied rollout whose counters cannot be
+    told apart from the original, and two ids sharing a prefix are two sessions: both are
+    a REFUSE listing every candidate, never the newest."""
+    if len(rollouts) != 1:
+        die(f"{pattern_id!r} matches {len(rollouts)} Codex rollouts — pass a longer id or a "
+            ".jsonl path. Candidates:\n" + "\n".join(f"  {r}" for r in rollouts))
+    return rollouts[0]
+
 def pick_transcript(a):
     if a is not None:
         # An empty or glob-metachar argument would wildcard the id glob below into
@@ -230,9 +248,18 @@ def pick_transcript(a):
         if a.endswith(".jsonl") and os.path.exists(a):
             return a, "argv path"
         hits = glob.glob(os.path.join(PROJECTS_GLOB, "*", f"{a}*.jsonl"))
+        rollouts = codex_usage.find_rollouts(a, prefix=True)
+        if hits and rollouts:
+            # One id naming a Claude transcript AND a Codex rollout is never resolved by
+            # precedence: a row under the wrong host is the corrupted column again (#411).
+            die(f"{a!r} matches both a Claude transcript and a Codex rollout — pass a "
+                ".jsonl path. Candidates:\n" + "\n".join(f"  {h}" for h in sorted(hits) + rollouts))
+        if rollouts:
+            return one_rollout(a, rollouts), f"argv {a!r} (Codex rollout)"
         if hits:
             return newest_unambiguous(a, hits, f"argv {a!r}")
-        die(f"no transcript matching {a!r}. Pass a session id or a .jsonl path.")
+        die(f"no transcript matching {a!r} (looked in ~/.claude/projects and "
+            f"{codex_usage.codex_home()}/sessions). Pass a session id or a .jsonl path.")
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
     if sid:
         hits = glob.glob(os.path.join(PROJECTS_GLOB, "*", f"{sid}*.jsonl"))
@@ -415,8 +442,54 @@ def scan_work(transcript_path, t0, t1):
     return f"{credited(prs)}pr/{credited(iss)}iss"
 
 
+def codex_row(path, how, tier):
+    """The row for a Codex-hosted session (#411): measured where the host records it,
+    `n/a` where it does not, never zero. Codex has no price source here and no subagent
+    transcript layout this script can read, so `subagents` and `cost` are `n/a`; the
+    columns that are Claude effective units (turns, eff, out, eff/turn) are `n/a` too,
+    since Codex counters are a cumulative total with no per-turn record to weight. The
+    session's tokens go to stderr. The host is named in the note column."""
+    try:
+        session = codex_usage.measure(path)
+        t0, t1 = codex_usage.time_bounds(path)
+    except (OSError, ValueError) as e:
+        die(str(e))
+    if not (t0 and t1):
+        die(f"no timestamps in {path}")
+    try:
+        dur = (datetime.fromisoformat(t1.replace("Z", "+00:00"))
+               - datetime.fromisoformat(t0.replace("Z", "+00:00"))).total_seconds() / 3600
+    except ValueError:
+        die(f"unreadable timestamps in {path}")
+    sid = session["session_id"][:8]
+    work_note = scan_work(path, t0, t1)
+    row = (f"| {t0[5:10]} | {sid} | {dur:.1f} | n/a | n/a | n/a | n/a "
+           f"| <workload note> · host: codex · subagents: n/a · work: {work_note} · cost: n/a |")
+    print(row)
+    u = session["observed_cumulative_usage"]
+    print(f"\nresolved {sid} via {how}", file=sys.stderr)
+    print(f"  rollout: {path}", file=sys.stderr)
+    print("  host: codex. tokens (cumulative high-water, not priced): "
+          + ", ".join(f"{k} {u[k]}" for k in ("input_tokens", "cached_input_tokens",
+                                              "output_tokens", "reasoning_output_tokens",
+                                              "total_tokens")), file=sys.stderr)
+    print("  subagents: n/a and cost: n/a — no price source or child layout for Codex "
+          "here. These are NOT measured zeros; do not replace them with one.", file=sys.stderr)
+    if tier:
+        print(f"  --tier {tier} ignored: there is no cost to compare with its figure.", file=sys.stderr)
+    if work_note == "n/a":
+        print("  work: n/a — GitHub could not be asked (gh missing, unauthenticated, or "
+              "offline). This is NOT a measured zero; do not replace it with one.", file=sys.stderr)
+    print(f"  If that is not the session you are ending, STOP — pass the id explicitly.", file=sys.stderr)
+    print(f"\n(append to ~/Obsidian/no-it-all/briefs/usage-benchmark.md; replace only the "
+          f"<workload note> text — the host and the three measured suffixes stay)", file=sys.stderr)
+    sys.exit(0)
+
+
 target, tier = parse_args(sys.argv[1:])
 path, how = pick_transcript(target)
+if codex_usage.is_rollout(path):
+    codex_row(path, how, tier)
 n = 0; eff = 0.0; out = 0; t0 = t1 = None
 selected = Responses()
 with open(path, errors="replace") as f:

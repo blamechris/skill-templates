@@ -3,6 +3,11 @@
 
 No prompt or tool content is copied. Without --out-dir, capture prints JSON only.
 
+CODEX HOSTS (#411): --session may name a Codex session id (found under $CODEX_HOME/sessions,
+default ~/.codex) or a rollout path. The checkpoint carries `host: codex`, cost null and
+`priced: false`; aggregation lists such checkpoints under `codex_sessions` and keeps them out
+of every Claude dollar and token total. An id matching both hosts is a REFUSE.
+
 SCOPE: children are found by session id across every project dir, not only beside the
 transcript: a worktree recycle moves the main transcript and leaves earlier children in
 the old dir (#377). The roots come from usage_accounting.session_subagent_roots and the
@@ -26,6 +31,7 @@ from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codex_usage
 from usage_accounting import (RATE_CARD_VERSION, Responses, record_problem, price_usage, session_child_files,
                               session_subagent_roots, split_project_dirs, token_split)
 
@@ -64,12 +70,48 @@ def resolve_session(value):
         return path if path.is_absolute() else Path(os.getcwd()) / path
     if any(c in value for c in "*?["):
         raise ValueError("wildcard session ID refused")
+    rollouts = codex_usage.find_rollouts(value)
     # The projects dir is escaped: a `[` or `*` in HOME must not turn into a pattern (#397).
     projects = glob.escape(str(Path.home() / ".claude" / "projects"))
     hits = [Path(p) for p in glob.glob(os.path.join(projects, "*", value + ".jsonl"))]
+    if hits and rollouts:
+        # Never resolved by precedence: a checkpoint under the wrong host is not repairable (#411).
+        raise ValueError("session ID matches both a Claude transcript and a Codex rollout; "
+                         "pass an exact path")
+    if not hits and rollouts:
+        if len(rollouts) != 1:
+            raise ValueError("session ID resolves to %d Codex rollouts; pass an exact path" % len(rollouts))
+        return Path(rollouts[0])
     if len(hits) != 1:
         raise ValueError("session ID resolves to %d main transcripts; pass an exact path" % len(hits))
     return hits[0]
+
+
+def capture_codex(path, run_id, captured_at, status):
+    """A Codex-hosted session's checkpoint (#411). Tokens are the rollout's cumulative
+    high-water counters as codex_usage reads them; there is no price source, so cost is
+    null and `priced` is false, never zero. `host` marks it so latest_totals keeps it out
+    of every Claude dollar and token total."""
+    session = codex_usage.measure(path)
+    first, last = codex_usage.time_bounds(path)
+    digest = hashlib.sha256()
+    byte_count = 0
+    with path.open("rb") as fh:
+        for raw in fh:
+            digest.update(raw)
+            byte_count += len(raw)
+    return {"run_id": run_id, "session_id": session["session_id"], "captured_at": captured_at,
+            "status": status, "host": "codex", "rate_card": None, "priced": False,
+            "cost_usd": None,
+            "source_coverage": [{"path": str(path), "bytes": byte_count,
+                                 "sha256": digest.hexdigest()}],
+            "first_timestamp": first, "last_timestamp": last,
+            "observation_count": session["observation_count"],
+            "observed_cumulative_usage": session["observed_cumulative_usage"],
+            "disjoint_usage": session["disjoint_usage"],
+            "unknown_counter_fields": session["unknown_counter_fields"],
+            "coverage": {"hierarchy": "unknown", "pricing": "unknown",
+                         "children": "not_measured"}}
 
 
 def capture(path, run_id, captured_at, status):
@@ -184,6 +226,7 @@ def capture_session(path, run_id, captured_at, status):
 
 def latest_totals(directory):
     latest = {}
+    codex_latest = {}
     for path in directory.glob("*.json"):
         try:
             doc = json.loads(path.read_text())
@@ -191,7 +234,8 @@ def latest_totals(directory):
             raise ValueError(f"{path}: checkpoint is not valid JSON ({exc})") from exc
         if not isinstance(doc, dict):
             raise ValueError(f"{path}: checkpoint is not a JSON object ({type(doc).__name__})")
-        if doc.get("rate_card") != RATE_CARD_VERSION:
+        is_codex = doc.get("host") == "codex"
+        if not is_codex and doc.get("rate_card") != RATE_CARD_VERSION:
             raise ValueError(f"{path}: mixed rate-card versions; reprice or segregate checkpoints")
         # The latest-checkpoint comparison below keys and orders on these, so each must be
         # a string capture() would have written; checked before any two are compared (#469).
@@ -202,9 +246,14 @@ def latest_totals(directory):
                 raise ValueError(f"{path}: checkpoint {name} is not a string "
                                  f"({type(doc[name]).__name__})")
         key = (doc["run_id"], doc["session_id"])
-        if key not in latest or (doc["captured_at"], doc["status"] == "final") > (latest[key]["captured_at"], latest[key]["status"] == "final"):
-            latest[key] = doc
-            latest[key]["_path"] = path
+        # Codex checkpoints are counted apart: their tokens are not Claude tokens and they
+        # carry no dollars, so summing them into the Claude totals would corrupt both (#411).
+        bucket = codex_latest if is_codex else latest
+        if key not in bucket or (doc["captured_at"], doc["status"] == "final") > (bucket[key]["captured_at"], bucket[key]["status"] == "final"):
+            bucket[key] = doc
+            bucket[key]["_path"] = path
+    for doc in codex_latest.values():
+        doc.pop("_path")
     # Validate every document's response items before accumulating anything (#467).
     for doc in latest.values():
         path = doc.pop("_path")
@@ -320,6 +369,13 @@ def latest_totals(directory):
     for key in (role + suffix for role in ("parent", "children", "all_in")
                 for suffix in ("_lower_usd", "_upper_usd", "_usd")):
         result[key] = str(result[key])
+    if codex_latest:
+        result["codex_sessions_excluded_from_totals"] = len(codex_latest)
+        result["codex_sessions"] = [
+            {"run_id": run_id, "session_id": session_id, "captured_at": doc["captured_at"],
+             "status": doc["status"], "cost_usd": None,
+             "observed_cumulative_usage": doc.get("observed_cumulative_usage")}
+            for (run_id, session_id), doc in sorted(codex_latest.items())]
     return result
 
 
@@ -342,8 +398,12 @@ def main():
         if instant.tzinfo is None:
             raise ValueError("capture timestamp needs a timezone")
         at = instant.astimezone(timezone.utc).isoformat()
-        doc, main_dir = capture_session(path, args.run_id or path.stem, at, args.status)
-        if doc["quality"]["split_project_dirs"]:
+        if codex_usage.is_rollout(path):
+            doc, main_dir = capture_codex(path, args.run_id or codex_usage.measure(path)["session_id"],
+                                          at, args.status), None
+        else:
+            doc, main_dir = capture_session(path, args.run_id or path.stem, at, args.status)
+        if doc.get("quality", {}).get("split_project_dirs"):
             # stderr only: stdout is the JSON, or the written path.
             print(f"WARNING: subagent transcripts for {doc['session_id']} found in "
                   f"{doc['quality']['split_project_dirs']} project dirs — the harness most likely "
@@ -355,7 +415,8 @@ def main():
         if args.out_dir:
             args.out_dir.mkdir(parents=True, exist_ok=True)
             stamp = instant.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            dest = args.out_dir / (path.stem + "-" + stamp + ".json")
+            dest = args.out_dir / (doc["session_id"] + "-" + stamp + ".json") if doc.get("host") == "codex" \
+                else args.out_dir / (path.stem + "-" + stamp + ".json")
             with dest.open("x") as fh:
                 fh.write(encoded)
             print(dest)
