@@ -399,8 +399,7 @@ at any cost; the figures stop nothing.
 
 The basis is the whole session's coordinator and subagents, using the script's
 transcript-priced lower bound. This covers Claude only, excluding Codex; do not substitute exit-only harness totals.
-Both HIGH names share one figure until the depths separate; revisit after four
-more HIGH rows.
+One HIGH figure until depths separate; revisit after four more HIGH rows.
 
 <!--default:review-on-a-stable-head-->
 Review a stable commit and push nothing on top until all reports return.
