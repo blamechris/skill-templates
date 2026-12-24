@@ -1612,14 +1612,14 @@ def resolve_cap(kind, rows, use_cached=True, samples=None):
     if caps:
         na = sum(1 for x in ianc.get(kind, []) if x)
         if na == len(caps):
-            zero = ("METER-anchored (each reading's recorded meter offset subtracted), "
+            zero = ("METER-anchored (each reading's fitted meter offset subtracted), "
                     "so valid after an out-of-band reset")
         else:
             zero = ("assumes the meter zeroed at the week open; wrong after an "
                     "out-of-band reset"
                     + (f" ({na} of {len(caps)} reading(s) are meter-anchored; the rest "
-                       f"predate the meter_off$ column or had no exact offset, and read "
-                       f"high)" if na else ""))
+                       f"predate the meter_off$ column, saw no reset or had no exact "
+                       f"offset, and may read high)" if na else ""))
         regime = _regime_note(iat.get(kind, []))
         caps = sorted(caps)
         med = caps[len(caps) // 2] if len(caps) % 2 else (caps[len(caps) // 2 - 1] + caps[len(caps) // 2]) / 2
@@ -2314,8 +2314,11 @@ MIN_PCT = 5.0   # below this, spend/(pct/100) amplifies rounding in the percenta
 
 
 def _ensure_column(col):
-    """Give an existing readings table a `col` column -- HEADER ONLY. (Docstring of
-    `_ensure_policy_column`, which is this for `policy`, applies unchanged.)
+    """Give an existing readings table a `col` column -- HEADER ONLY.
+
+    The parser resolves cells by header name, so a row carrying a field the header does
+    not name would be written and never read; the header moves first. Rows already on
+    file are not rewritten: their missing cell reads as None ("not measured").
     """
     if not READINGS.exists():
         return
@@ -2395,8 +2398,15 @@ def record(all_pct, fable_pct, note):
     # WEEK-anchored meaning (differentials subtract two rows' columns; changing the basis of
     # new rows only would corrupt every pair spanning old and new). The offset is written
     # alongside as its own columns, and meter-anchored spend is `all$ - meter_off$`.
+    # Only a FITTED reset is a measured anchor. meter_offset also answers (0, 0, exact)
+    # with no note when it saw no reset -- no desktop samples this week, or one unbroken
+    # segment, which cannot rule out a reset before the first sample. That is "not
+    # measured", not "verified zero", so it gets its own cell (`unk`, which parses as
+    # absent) and the row keeps the week-open assumption and its disclosure.
     off_all, off_fbl, _z, off_note, off_exact = meter_offset(wk)
-    off_cells = (f"{off_all:.2f} | {off_fbl:.2f}" if off_exact else "n/a | n/a")
+    fitted = off_exact and bool(off_note)
+    off_cells = ("n/a | n/a" if not off_exact
+                 else f"{off_all:.2f} | {off_fbl:.2f}" if fitted else "unk | unk")
 
     READINGS.parent.mkdir(parents=True, exist_ok=True)
     if not READINGS.exists():
@@ -2414,9 +2424,12 @@ def record(all_pct, fable_pct, note):
             "- `meter_off$` / `meter_off_fable$` — dollars of `all$` / `fable$` that the\n"
             "  meter had already FORGOTTEN (an out-of-band reset zeroed it mid-week), from\n"
             "  `meter_offset`. `all$ - meter_off$` is the spend the METER counts; use it for\n"
-            "  an ABSOLUTE cap. `0` = no reset; `n/a` = a reset whose offset could not be\n"
-            "  fitted, so no meter-anchored figure exists; an absent cell = row predates the\n"
-            "  columns. `all$` / `fable$` stay week-anchored so differentials keep cancelling.\n\n"
+            "  an ABSOLUTE cap. A number is written only for a reset found in the desktop\n"
+            "  samples and fitted; `n/a` = a reset whose offset could not be fitted; `unk` =\n"
+            "  no reset seen (no samples, or none detected), which does not rule one out; an\n"
+            "  absent cell = row predates the columns. `n/a`, `unk` and absent rows keep the\n"
+            "  week-open assumption. `all$` / `fable$` stay week-anchored so differentials\n"
+            "  keep cancelling.\n\n"
             "Implied cap = measure / (pct/100). The unit the meter really counts is the\n"
             "one whose implied cap stays STABLE across readings taken at different model\n"
             "mixes; the others swing. `usage-pace.py --units` does that comparison, and\n"
@@ -2451,6 +2464,10 @@ def record(all_pct, fable_pct, note):
         elif not off_exact:
             print(f"  {name:11s} {pct:g}% of cap, ${at_:,.2f} week spend  -> no "
                   f"meter-anchored cap implied ({off_note})")
+        elif not fitted:
+            print(f"  {name:11s} {pct:g}% of cap, ${at_:,.2f} week spend  -> cap "
+                  f"~${100*at_/pct:,.0f} (no reset seen in the desktop samples: assumes "
+                  f"the meter zeroed at the week open)")
         elif at_ - off <= 0:
             print(f"  {name:11s} {pct:g}% of cap, ${at_:,.2f} spent  -> no cap implied "
                   f"(the whole week's spend precedes the meter's zero)")

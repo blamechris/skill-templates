@@ -3643,8 +3643,8 @@ def run(off, pct=50.0, spend=1000.0):
     out=io.StringIO()
     with contextlib.redirect_stdout(out): up.record(pct, 10.0, "x")
     return out.getvalue()
-# (1) a reset: 400 of the 1000 week spend is forgotten -> meter-anchored 600 -> cap 1200
-o1=run((400.0, 50.0, None, "", True))
+# (1) a FITTED reset: 400 of the 1000 week spend is forgotten -> meter-anchored 600 -> cap 1200
+o1=run((400.0, 50.0, None, "anchored to the out-of-band reset of 09-04 00:00 PT", True))
 r=up.read_readings()[-1]
 print("ROW", r["all_at"], r["off_all"], r["off_fable"])
 print("CAP1200" if "cap ~$1,200" in o1 and "meter-anchored" in o1 else "NOCAP:"+o1.replace("\n","|"))
@@ -3655,9 +3655,24 @@ note="meter reset out of band 09-04 00:00 PT; too few samples to anchor"
 o2=run((0.0, 0.0, None, note, False))
 r=up.read_readings()[-1]
 print("INEXACT", r["off_all"], "NOTE" if note in o2 and "cap ~$" not in o2.split("all-models")[1].split("fable")[0] else "BAD:"+o2.replace("\n","|"))
-# (3) no reset: offset 0, same cap as before
+# (3) no reset seen: NOT a measured zero -- cell `unk` (parses as absent), same cap as
+# before, and the week-open assumption is disclosed rather than dropped
 o3=run((0.0, 0.0, None, "", True))
-print("NORESET", "cap ~$2,000" in o3, up.read_readings()[-1]["off_all"])
+print("NORESET", "cap ~$2,000" in o3 and "assumes the meter zeroed" in o3,
+      up.read_readings()[-1]["off_all"], "| unk | unk |" in up.READINGS.read_text())
+# (3b) the REAL helper with no desktop samples this week takes the same path: meter_offset
+# answers (0, 0, exact) there, and that must not become a claim of anchoring
+import importlib
+real=importlib.util.module_from_spec(spec); spec.loader.exec_module(real)
+up.meter_offset=real.meter_offset; up.plan_samples=lambda: []
+real.plan_samples=lambda: []
+up.scan=lambda wk, *a, **k: {"all": 1000.0, "fable": 200.0}
+out=io.StringIO()
+with contextlib.redirect_stdout(out): up.record(50.0, 10.0, "x")
+nr=up.read_readings()[-1]
+up.CALIB=d/"none.json"
+c,b,_=up.resolve_cap("all", [nr], use_cached=False)
+print("NOSAMPLES", nr["off_all"], "METER-anchored" not in b and "assumes the meter zeroed" in b)
 # (4) absolute resolve_cap prefers the anchored value when the column is present
 up.CALIB=d/"none.json"
 rows=[r for r in up.read_readings()][:1]   # the reset row
@@ -3676,9 +3691,12 @@ printf '%s' "$got" | grep -q '^HDRDOC$' \
 printf '%s' "$got" | grep -q '^INEXACT None NOTE$' \
   && ok "an inexact offset prints the note and no cap, and records n/a (never a guess)" \
   || bad "inexact offset prints the note, no cap" "$(flat "$got")"
-printf '%s' "$got" | grep -q '^NORESET True 0.0$' \
-  && ok "with no reset the offset is 0 and the confirmation cap is unchanged" \
-  || bad "no-reset confirmation unchanged" "$(flat "$got")"
+printf '%s' "$got" | grep -q '^NORESET True None True$' \
+  && ok "with no reset seen the cell is unk (not a measured 0) and the cap keeps its disclosure" \
+  || bad "no-reset-seen records unk and discloses the week-open assumption" "$(flat "$got")"
+printf '%s' "$got" | grep -q '^NOSAMPLES None True$' \
+  && ok "no desktop samples (real meter_offset) records no anchor and resolve_cap keeps the week-open basis" \
+  || bad "no desktop samples must not claim a meter anchor" "$(flat "$got")"
 printf '%s' "$got" | grep -q '^RESOLVE 1200 ANCHORED$' \
   && ok "resolve_cap's absolute branch prefers the meter-anchored value and says so" \
   || bad "resolve_cap prefers meter-anchored" "$(flat "$got")"
@@ -3707,6 +3725,14 @@ new=dict(base, at="2026-09-29T10:00-07:00", all_pct=60.0, fable_pct=60.0, all_at
 without=diff([base,new])
 withcol=diff([base, dict(new, off_all=300.0, off_fable=300.0)])
 print("DIFF", without, withcol, without==withcol and bool(without))
+# record() appending to that old table migrates the header and both rows reread correctly
+import contextlib, io
+up.HIST=d
+up.scan=lambda wk, *a, **k: {"all": 1000.0, "fable": 200.0}
+up.meter_offset=lambda wk, *a, **k: (400.0, 50.0, None, "anchored to the out-of-band reset", True)
+with contextlib.redirect_stdout(io.StringIO()): up.record(50.0, 10.0, "y")
+r=up.read_readings()
+print("MIGRATE", len(r), r[0]["off_all"], r[1]["off_all"], r[1]["off_fable"], r[0]["all_at"])
 PY_247B
 )
 printf '%s' "$got" | grep -q '^OLD 1 None 600.0$' \
@@ -3718,6 +3744,9 @@ printf '%s' "$got" | grep -q '^OLDBASIS 3000 True$' \
 printf '%s' "$got" | grep -q '^DIFF .* True$' \
   && ok "a differential across an old row and a new row is unchanged by the offset column" \
   || bad "differential unchanged by meter_off" "$(flat "$got")"
+printf '%s' "$got" | grep -q '^MIGRATE 2 None 400.0 50.0 600.0$' \
+  && ok "record on an old-format table adds the offset columns and both rows reread" \
+  || bad "record migrates an old-format table" "$(flat "$got")"
 
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
 [ "$fail" -eq 0 ] || exit 1
