@@ -18,18 +18,20 @@ name: reindex-after-merge
 # AFTER the squash, when the correct values finally exist, and opens a PR with
 # them.
 #
-# ── How the reindex PR gets its `validate` run (#189) ────────────────────────
+# ── How the reindex PR gets its `validate` result (#189) ─────────────────────
 # PRs opened or pushed with the default GITHUB_TOKEN do not trigger other
 # workflows. GitHub does this on purpose, to stop a workflow from recursively
 # triggering itself, so the PR this job opens gets no pull_request run and sat
 # with zero checks (UNSTABLE) until someone closed and reopened it by hand.
 #
 # GitHub exempts workflow_dispatch from that guard. So after the PR is opened or
-# updated, this job dispatches validate-registry.yml on the reindex branch. That
-# run checks the branch's head commit, which is the PR's head, so the PR shows
-# `validate` with no human step. It cannot loop: validate-registry.yml only
-# reads the tree and pushes nothing, and this workflow starts only on a push to
-# main that touches an index input.
+# updated, this job dispatches validate-registry.yml on the reindex branch. A
+# dispatched run's own job checks are NOT listed on a PR (GitHub lists only
+# checks from push/pull_request-type events), so validate-registry.yml's
+# `report-dispatched-status` job posts the result as a `validate` commit status
+# on the branch head, which is the PR head. Commit statuses do show on the PR.
+# It cannot loop: validate-registry.yml only reads the tree and posts a status,
+# and this workflow starts only on a push to main that touches an index input.
 #
 # Do not swap in a PAT to get the pull_request run back; the loop protection is
 # worth more than that, and the dispatch needs only `actions: write`. If the
@@ -164,13 +166,13 @@ jobs:
           This PR is `./scripts/build-index.sh` run on `main` after the squash. Nothing
           was hand-edited. Only `registry.json` changes.
 
-          **Where the `validate` check comes from:** this PR was opened with the
+          **Where the `validate` status comes from:** this PR was opened with the
           default `GITHUB_TOKEN`, and GitHub does not trigger `pull_request` workflows
           from token-authored events (recursion guard). The reindex job therefore
-          dispatches `validate-registry.yml` on this branch, and its run reports on
-          this PR's head commit. If no `validate` check appears, close and reopen the
-          PR by hand; see the comment block at the top of
-          `.github/workflows/reindex-after-merge.yml`.
+          dispatches `validate-registry.yml` on this branch, and that run posts its
+          result as a `validate` commit status on this PR's head commit. If no
+          `validate` status appears, close and reopen the PR by hand; see the comment
+          block at the top of `.github/workflows/reindex-after-merge.yml`.
 
           Opened automatically by `.github/workflows/reindex-after-merge.yml`.
           BODY

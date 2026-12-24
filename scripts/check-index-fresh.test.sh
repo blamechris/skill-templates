@@ -244,9 +244,21 @@ else
   else
     bad "validate-registry.yml accepts workflow_dispatch" "no workflow_dispatch trigger in $VALIDATE_WF"
   fi
+  # A dispatched run's job check is not listed on the PR; only a commit status is.
+  if grep -qF "if: always() && github.event_name == 'workflow_dispatch'" "$VALIDATE_WF" \
+     && grep -qE '^      statuses: write$' "$VALIDATE_WF" \
+     && grep -qF 'statuses/${GITHUB_SHA}' "$VALIDATE_WF" \
+     && grep -qF -- '-f context=validate' "$VALIDATE_WF"; then
+    ok "a dispatched validate run posts its result as a validate commit status"
+  else
+    bad "a dispatched validate run posts its result as a validate commit status" \
+        "report-dispatched-status job, its statuses: write, or the status call is missing"
+  fi
 
+  # Anchored to the permissions block (two-space indent), so prose that names a
+  # permission in a comment cannot satisfy the check.
   for perm in 'contents: write' 'pull-requests: write' 'actions: write'; do
-    if grep -qF "$perm" "$REINDEX_WF"; then
+    if grep -qE "^  ${perm}\$" "$REINDEX_WF"; then
       ok "workflow declares '$perm'"
     else
       bad "workflow declares '$perm'"
