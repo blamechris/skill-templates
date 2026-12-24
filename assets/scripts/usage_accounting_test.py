@@ -132,6 +132,32 @@ class UsageAccountingTests(unittest.TestCase):
                 self.assertEqual((priced["lower_usd"], priced["upper_usd"]),
                                  (Decimal(expected), Decimal(expected)))
 
+    def test_5_2_models_are_priced_from_the_published_card(self):
+        # #534: Fable 5.2 and Mythos 5.2 were unpriced and dropped out of totals. Published
+        # rates per million: $8 input, $40 output, $10 5m write, $16 1h write, $0.20 cache
+        # read (0.025x). Mythos 5.1 carries the Fable 5.1 rates.
+        def one_million_each(geo):
+            return {"input_tokens": 1000000, "output_tokens": 1000000,
+                    "cache_creation_input_tokens": 2000000,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 1000000,
+                                       "ephemeral_1h_input_tokens": 1000000},
+                    "cache_read_input_tokens": 1000000, "inference_geo": geo}
+        for model, expected in (("claude-fable-5-2", "74.20"), ("claude-mythos-5-2", "74.20"),
+                                ("claude-mythos-5-1", "92.75"), ("claude-fable-5-1", "92.75")):
+            with self.subTest(model=model):
+                priced = price_usage(one_million_each("global"), model)
+                self.assertEqual((priced["lower_usd"], priced["upper_usd"]),
+                                 (Decimal(expected), Decimal(expected)))
+                us = price_usage(one_million_each("us"), model)
+                self.assertEqual(us["lower_usd"], Decimal(expected) * Decimal("1.1"))
+                unknown = price_usage(one_million_each("not_available"), model)
+                self.assertTrue(unknown["geography_uncertain"])
+        fast = price_usage({"output_tokens": 1000000, "speed": "fast",
+                            "inference_geo": "global"}, "claude-fable-5-2")
+        self.assertEqual(fast["lower_usd"], Decimal(80))
+        with self.assertRaises(ValueError):
+            price_usage({"output_tokens": 1, "speed": "fast"}, "claude-fable-5-1")
+
     def test_streaming_and_copied_partial_choose_one_coherent_response(self):
         selected = Responses()
         initial = rec("2026-09-29T00:00:00Z", "r", "m", "claude-opus-5-5", 2,

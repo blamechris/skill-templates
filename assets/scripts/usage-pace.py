@@ -111,7 +111,7 @@ STRADDLE_GRACE_MS = 3_600_000
 # disclosed instead (resolve_cap), because a cap 9% low divided into a numerator that is
 # no longer 9% low overstates the percentage by 9%, which is a wrong VERDICT and not just
 # a wrong dollar figure.
-COST_POLICY = "coherent-response-geo-bounds-2026-12-16"
+COST_POLICY = "coherent-response-geo-bounds-2026-12-24"
 CACHE_V = 7        # old nine-field entries cannot carry geography uncertainty;
                    # discard them and rescan once instead.
 
