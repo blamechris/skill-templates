@@ -21,6 +21,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  # reindex-after-merge.yml dispatches this on its own branch. A PR opened with
+  # the default GITHUB_TOKEN triggers no pull_request run, but GitHub exempts
+  # workflow_dispatch from that guard, and the run's check lands on the branch's
+  # head commit, so the reindex PR shows `validate` like any other PR (#189).
+  workflow_dispatch:
 
 # Least privilege: this workflow only reads the checked-out tree.
 permissions:

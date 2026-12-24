@@ -227,7 +227,25 @@ else
     bad "workflow documents that GITHUB_TOKEN PRs do not trigger other workflows"
   fi
 
-  for perm in 'contents: write' 'pull-requests: write'; do
+  # GITHUB_TOKEN PRs get no pull_request run, so the job dispatches validation on
+  # its branch (#189). That needs actions: write, a dispatch call on both the
+  # open and the update path, and a workflow_dispatch trigger on the validator.
+  VALIDATE_WF="$ROOT/.github/workflows/validate-registry.yml"
+  dispatches="$(grep -c 'dispatch_validate$' "$REINDEX_WF" || true)"
+  if grep -qF 'gh workflow run validate-registry.yml --ref "$BRANCH"' "$REINDEX_WF" \
+     && [ "$dispatches" -ge 2 ]; then
+    ok "reindex job dispatches validate-registry.yml on its branch (open and update paths)"
+  else
+    bad "reindex job dispatches validate-registry.yml on its branch (open and update paths)" \
+        "dispatch command missing or called $dispatches time(s), want 2"
+  fi
+  if grep -qE '^[[:space:]]+workflow_dispatch:[[:space:]]*$' "$VALIDATE_WF"; then
+    ok "validate-registry.yml accepts workflow_dispatch"
+  else
+    bad "validate-registry.yml accepts workflow_dispatch" "no workflow_dispatch trigger in $VALIDATE_WF"
+  fi
+
+  for perm in 'contents: write' 'pull-requests: write' 'actions: write'; do
     if grep -qF "$perm" "$REINDEX_WF"; then
       ok "workflow declares '$perm'"
     else
