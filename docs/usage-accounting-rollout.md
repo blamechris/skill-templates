@@ -13,7 +13,7 @@ and paused cost breaker remain unchanged until a separately approved rollout.
 3. Run the repository suites and a read-only scan of a retained transcript sample.
    Compare the exact rate-card version, unpriced coverage, parent/child response
    counts, and lower/upper dollar totals. Do not infer meter percentages from dollars.
-4. At a quiet session boundary, install `usage_accounting.py`, `usage-pace.py`,
+4. At a quiet session boundary, install `usage_accounting.py`, `codex_usage.py`, `usage-pace.py`,
    `usage-benchmark-row.py`, and `usage-checkpoint.py` together in
    `~/.claude/scripts/`. Copy `usage-trend.py` and `usage_accounting.py` together
    to `~/.claude/usage-history/`, the existing scheduled trend path; the sibling

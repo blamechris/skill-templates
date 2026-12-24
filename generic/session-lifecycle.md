@@ -279,6 +279,7 @@ together per machine because End step 1 and `/next` use the same installed copie
 mkdir -p ~/.claude/scripts ~/.claude/usage-history
 cp assets/scripts/usage_accounting.py ~/.claude/scripts/
 cp assets/scripts/usage_accounting.py ~/.claude/usage-history/
+cp assets/scripts/codex_usage.py ~/.claude/scripts/
 cp assets/scripts/session-seed.py assets/scripts/session-pulse.py assets/scripts/usage-benchmark-row.py \
    assets/scripts/usage-checkpoint.py \
    assets/scripts/usage-pace.py assets/scripts/usage-trend.py assets/scripts/filed-from.py \
@@ -296,7 +297,10 @@ and a new caller beside an old engine fails (an `ImportError`, or a `KeyError` a
 `~/.claude/usage-history/usage-trend.py`, so the callers' copy can write the trend there too;
 that is why both engine copies precede every caller copy. The two copies of
 `usage_accounting.py` must be the same file version: copy both from the same checkout in the
-same pass, and never update one without the other.
+same pass, and never update one without the other. `usage-benchmark-row.py` and
+`usage-checkpoint.py` read Codex-hosted sessions through `codex_usage.py`, an optional import
+from the same directory; without it a Claude session still works and a Codex one (classified by
+`usage_accounting.py`) is a REFUSE that names the missing file.
 
 The last copy updates the existing scheduled `~/.claude/usage-history/usage-trend.py`
 path beside its shared module. Confirm that schedule before rollout;

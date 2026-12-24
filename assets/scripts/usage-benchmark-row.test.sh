@@ -1978,5 +1978,59 @@ rc1=$(l_run "$CH" 2b3c4d5e 2>/dev/null); rc2=$(l_run "$CH" "$TMP/l-copy-out/$CU.
   || bad "a transcript copied beside an explicit path is counted once (/1), eff unchanged" \
          "projects='$(flat "$rc1")' explicit='$(flat "$rc2")'"
 
+# ======================= M — Codex-hosted sessions (#411)
+echo; echo "M. a Codex rollout prints a row naming its host; what Codex cannot measure is n/a"
+CXFIX="$HERE/fixtures/codex-rollout-invented.jsonl"
+CXH="$TMP/codexhome"; CXD="$CXH/sessions/2030/01/02"; mkdir -p "$CXD"
+CXF="$CXD/rollout-2030-01-02T03-00-00-cdx-invented-0001.jsonl"; cp "$CXFIX" "$CXF"
+NOGH="/usr/bin:/bin"   # no gh: the fixture names no PR, so work is a measured 0pr/0iss
+m_run() { # <claude-home> <codex-home> args...
+  local h="$1" c="$2"; shift 2
+  HOME="$h" CODEX_HOME="$c" PATH="$NOGH" env -u CLAUDE_CODE_SESSION_ID "$PY" "$SUT" "$@"; }
+out=$(m_run "$HOME" "$CXH" cdx-invented 2>"$TMP/m.err"); rc=$?
+expect_row='| 01-02 | cdx-inve | 1.5 | n/a | n/a | n/a | n/a | <workload note> · host: codex · subagents: n/a · work: 0pr/0iss · cost: n/a |'
+[ "$rc" -eq 0 ] && [ "$out" = "$expect_row" ] \
+  && ok "a Codex id prints a row: host named, subagents/cost n/a, work measured, duration from the rollout" \
+  || bad "a Codex id prints a row: host named, subagents/cost n/a, work measured, duration from the rollout" "rc=$rc $(flat "$out") $(flat "$(cat "$TMP/m.err")")"
+grep -q 'total_tokens 300' "$TMP/m.err" && grep -q 'not priced' "$TMP/m.err" \
+  && ok "the Codex high-water tokens go to stderr, not into the row" \
+  || bad "the Codex high-water tokens go to stderr, not into the row" "$(flat "$(cat "$TMP/m.err")")"
+out2=$(m_run "$HOME" "$TMP/none" "$CXF" 2>/dev/null)
+[ "$out2" = "$expect_row" ] \
+  && ok "an explicit rollout path prints the same row, with no CODEX_HOME lookup" \
+  || bad "an explicit rollout path prints the same row, with no CODEX_HOME lookup" "$(flat "$out2")"
+out3=$(m_run "$HOME" "$CXH" --tier high-panel cdx-invented 2>"$TMP/m3.err"); rc=$?
+[ "$rc" -eq 0 ] && [ "$out3" = "$expect_row" ] && grep -q 'tier high-panel ignored' "$TMP/m3.err" \
+  && ok "--tier on a Codex row is ignored on stderr (no cost to compare), never a zero" \
+  || bad "--tier on a Codex row is ignored on stderr (no cost to compare), never a zero" "rc=$rc"
+# Cross-host ambiguity REFUSES: a Claude transcript and a Codex rollout both match
+XH="$TMP/xhome"; mkdir -p "$XH/.claude/projects/-demo"
+gen "$XH/.claude/projects/-demo/cdx-invented-0001.jsonl" 5 1 msgid
+out=$(m_run "$XH" "$CXH" cdx-invented 2>&1); rc=$?
+[ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q '^REFUSE: .*both a Claude transcript and a Codex rollout' && ! printf '%s' "$out" | grep -q '^| ' \
+  && ok "an id matching a Claude transcript AND a Codex rollout REFUSES (no precedence guess)" \
+  || bad "an id matching a Claude transcript AND a Codex rollout REFUSES (no precedence guess)" "rc=$rc $(flat "$out")"
+# the Claude transcript still resolves alone when no rollout matches
+out=$(m_run "$XH" "$TMP/none" cdx-invented 2>/dev/null); rc=$?
+[ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'subagents: 0.0M/0 · work: .* · cost: \$' && ! printf '%s' "$out" | grep -q 'host:' \
+  && ok "a Claude transcript with no matching rollout is the unchanged Claude row (no host marker)" \
+  || bad "a Claude transcript with no matching rollout is the unchanged Claude row (no host marker)" "rc=$rc $(flat "$out")"
+# two rollouts for one id REFUSE
+cp "$CXFIX" "$CXH/sessions/2030/01/02/rollout-2030-01-02T05-00-00-cdx-invented-0001.jsonl"
+out=$(m_run "$HOME" "$CXH" cdx-invented-0001 2>&1); rc=$?
+[ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q '^REFUSE: .*matches 2 Codex rollouts' \
+  && ok "an id matching several rollout files REFUSES and lists them" \
+  || bad "an id matching several rollout files REFUSES and lists them" "rc=$rc $(flat "$out")"
+# missing sources
+out=$(m_run "$HOME" "$TMP/none" cdx-invented 2>&1); rc=$?
+[ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q '^REFUSE: no transcript matching' && printf '%s' "$out" | grep -qF "$TMP/none/sessions" && ! printf '%s' "$out" | grep -q '^| ' \
+  && ok "a Codex id with no sessions dir REFUSES, naming both places it looked" \
+  || bad "a Codex id with no sessions dir REFUSES, naming both places it looked" "rc=$rc $(flat "$out")"
+printf '%s\n' '{"timestamp":"2030-01-02T03:00:00.000Z","type":"session_meta","payload":{"id":"cdx-empty-0002"}}' > "$TMP/rollout-empty.jsonl"
+out=$(m_run "$HOME" "$CXH" "$TMP/rollout-empty.jsonl" 2>&1); rc=$?
+[ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q '^REFUSE: .*holds no measured token usage' && ! printf '%s' "$out" | grep -q '^| ' \
+  && ok "a rollout with no token counts REFUSES instead of printing a zero row" \
+  || bad "a rollout with no token counts REFUSES instead of printing a zero row" "rc=$rc $(flat "$out")"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

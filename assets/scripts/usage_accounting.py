@@ -1,6 +1,7 @@
 """Shared, versioned Claude transcript accounting. No transcript text is retained."""
 import errno
 import glob
+import json
 import os
 from decimal import Decimal
 from datetime import datetime
@@ -403,3 +404,34 @@ class Responses:
     def without_terminal_metadata(self):
         return sum(not bool((item["record"].get("message") or {}).get("stop_reason"))
                    for item in self.selected.values())
+
+
+def codex_home():
+    return os.environ.get("CODEX_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".codex")
+
+
+def is_codex_rollout(path):
+    """True for a Codex rollout, decided WITHOUT trusting the file's content alone: a name
+    `rollout-*.jsonl`, a place under CODEX_HOME/sessions, or a first record that is a
+    `session_meta`. A malformed first line must not turn a rollout into a Claude
+    transcript, so a name or place match wins over what the content parses to. It lives
+    here rather than in codex_usage.py so a caller installed without that module still
+    refuses a rollout instead of capturing it as an empty Claude session."""
+    p = Path(path)
+    if p.name.startswith("rollout-") and p.suffix == ".jsonl":
+        return True
+    try:
+        sessions = Path(codex_home(), "sessions").resolve()
+        if sessions in p.resolve().parents:
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.strip():
+                    record = json.loads(line)
+                    return isinstance(record, dict) and record.get("type") == "session_meta"
+    except (OSError, ValueError):
+        pass
+    return False

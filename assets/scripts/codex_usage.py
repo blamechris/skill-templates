@@ -1,14 +1,27 @@
 #!/usr/bin/env python3
-"""Read explicit Codex-shaped JSONL fixtures; never discover sessions or write state.
+"""Read Codex rollout JSONL: an explicit path, or one found by id under CODEX_HOME. Never
+writes state.
 
 Experimental counter contract, validated with invented fixtures only. This is not
 Claude accounting, a pricing source, or evidence of complete live Codex coverage.
 """
 import argparse
+import glob
+import hashlib
 import json
+import os
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
+
+# The host classifier lives in usage_accounting.py, which every install copies, so a caller
+# without this module can still tell a rollout from a Claude transcript (#411). Appended, not
+# prepended: a caller that already chose its usage_accounting must keep it.
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.append(_HERE)
+from usage_accounting import codex_home, is_codex_rollout as is_rollout  # noqa: E402
 
 REQUIRED = ("input_tokens", "output_tokens", "total_tokens")
 OPTIONAL = ("cached_input_tokens", "reasoning_output_tokens")
@@ -64,11 +77,14 @@ def _disjoint(usage):
     }
 
 
-def report(paths):
+def report(paths, texts=None):
     """Report one coherent high-water observation per session, never a sum of snapshots.
 
     No cross-session sum: supplied files cannot prove whether parent/fork/child
     counters overlap, or whether other files and sessions are missing.
+
+    `texts` maps a given path to text the caller already read, so a caller that also
+    hashes and timestamps the file measures the very bytes it hashed (one snapshot).
     """
     diagnostics, sessions, session_sources, seen_paths = [], {}, {}, set()
     duplicate_paths = ignored = 0
@@ -84,7 +100,8 @@ def report(paths):
                 duplicate_paths += 1
                 continue
             seen_paths.add(path)
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = (texts[given] if texts is not None
+                     else path.read_text(encoding="utf-8")).splitlines()
         except (OSError, UnicodeError, ValueError):
             problem("unreadable_source", given)
             continue
@@ -178,6 +195,71 @@ def report(paths):
         "sessions": results,
         "diagnostics": diagnostics,
     }
+
+
+# --- host lookup, shared by usage-checkpoint.py and usage-benchmark-row.py -------------
+# Codex writes $CODEX_HOME/sessions/YYYY/MM/DD/rollout-<local timestamp>-<id>.jsonl, with
+# CODEX_HOME defaulting to ~/.codex. Lookup is by that layout only, never a directory
+# sweep for "the newest", and a name or id matching more than one file is the caller's
+# REFUSE (the same rule the Claude lookup has), never a guess.
+ROLLOUT_NAME = re.compile(r"^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-([A-Za-z0-9_-]{1,128})\.jsonl$")
+
+
+def find_rollouts(session_id, prefix=False):
+    """Rollout files under CODEX_HOME whose id is `session_id` (or starts with it, for a
+    short id when `prefix`). Sorted; empty when there is no sessions dir at all."""
+    root = glob.escape(os.path.join(codex_home(), "sessions"))
+    hits = []
+    for found in glob.glob(os.path.join(root, "*", "*", "*", "rollout-*.jsonl")):
+        match = ROLLOUT_NAME.match(os.path.basename(found))
+        if match and (match.group(1) == session_id or (prefix and match.group(1).startswith(session_id))):
+            hits.append(found)
+    return sorted(hits)
+
+
+MAX_ROLLOUT_BYTES = 256 * 1024 * 1024
+
+
+def snapshot(path):
+    """Read the rollout ONCE and derive everything from that buffer: the measured session,
+    first and last timestamp, byte count and sha256. A live append after the read cannot
+    leave a hash or last timestamp that covers usage the measurement never saw.
+
+    Raises ValueError (a REFUSE for the callers) when the file is unreadable, over
+    MAX_ROLLOUT_BYTES, or not exactly one session with measured cumulative usage; the
+    message carries diagnostic codes only, never record text."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_ROLLOUT_BYTES + 1)
+    except OSError as exc:
+        raise ValueError("Codex rollout %s is unreadable (%s)" % (path, type(exc).__name__)) from None
+    if len(raw) > MAX_ROLLOUT_BYTES:
+        raise ValueError("Codex rollout %s is over %d bytes" % (path, MAX_ROLLOUT_BYTES))
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        raise ValueError("Codex rollout %s cannot be measured: invalid_utf8" % path) from None
+    result = report([path], texts={path: text})
+    if result["diagnostics"]:
+        codes = sorted({d["code"] for d in result["diagnostics"]})
+        if codes == ["no_measured_usage"]:
+            raise ValueError("Codex rollout %s holds no measured token usage" % path)
+        raise ValueError("Codex rollout %s cannot be measured: %s" % (path, ", ".join(codes)))
+    sessions = result["sessions"]
+    if len(sessions) != 1 or sessions[0]["observed_cumulative_usage"] is None:
+        raise ValueError("Codex rollout %s holds no measured token usage" % path)
+    first = last = None
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        stamp = record.get("timestamp") if isinstance(record, dict) else None
+        if isinstance(stamp, str) and stamp:
+            first = first or stamp
+            last = stamp
+    return {"session": sessions[0], "first": first, "last": last, "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def main(argv=None):
