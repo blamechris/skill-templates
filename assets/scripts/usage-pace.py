@@ -719,7 +719,8 @@ def read_readings():
     hdr = None
     NUM = {"all_pct": "all%", "fable_pct": "fable%", "all_at": "all$", "fable_at": "fable$",
            "all_raw": "all_tok", "fable_raw": "fable_tok",
-           "all_ieq": "all_ieq", "fable_ieq": "fable_ieq"}
+           "all_ieq": "all_ieq", "fable_ieq": "fable_ieq",
+           "off_all": "meter_off$", "off_fable": "meter_off_fable$"}
     for line in READINGS.read_text().splitlines():
         if not line.startswith("|"):
             continue
@@ -752,11 +753,34 @@ UNITS = [("$", "all_at", "fable_at", "${:,.0f}"),
          ("input-eq tokens", "all_ieq", "fable_ieq", "{:,.0f}")]
 
 
-def implied_caps(rows, unit="$", policies=None, instants=None):
+def _anchored_at(r, meter, at):
+    """(spend, meter_anchored) for one row's one meter.
+
+    `all$` / `fable$` are WEEK-anchored and stay that way (differentials subtract them, so
+    the basis must not change under old rows). After an out-of-band meter reset they
+    overstate what the meter counts by the spend the meter forgot, which `record` writes
+    to `meter_off$` / `meter_off_fable$`. A row with a numeric offset is returned with it
+    subtracted; a row without one (written before the columns, or recorded when the offset
+    was not exact -- cell `n/a`) is returned unchanged and flagged False, never guessed.
+    """
+    off = r.get("off_all" if meter == "all" else "off_fable")
+    if at is None or off is None:
+        return at, False
+    return max(at - off, 0.0), True
+
+
+def implied_caps(rows, unit="$", policies=None, instants=None, anchored=False,
+                 anchors=None):
     """cap = measure_at_reading / (meter% / 100), per meter, in one candidate unit.
 
     A reading below MIN_PCT is dropped: dividing a small measure by a small percentage
     amplifies the percentage's own rounding into a wildly wrong cap.
+
+    `anchored=True` (dollars only) divides METER-anchored spend -- week spend minus the
+    row's recorded offset -- where the row has one; see `_anchored_at`. Off by default so
+    `--units`, which compares dollars against token columns that carry no offset, still
+    compares like with like. `anchors` is an out-param filled in lockstep with the caps:
+    True where that cap used a recorded offset.
 
     `policies` is an optional caller-supplied dict this fills in with the `policy` value
     of each row that actually CONTRIBUTED a cap, per meter. It exists so `resolve_cap` can
@@ -776,8 +800,13 @@ def implied_caps(rows, unit="$", policies=None, instants=None):
     for r in rows:
         for meter, pct, at in (("all", r["all_pct"], r.get(ak)),
                                ("fable", r["fable_pct"], r.get(fk))):
+            was = False
+            if anchored and unit == "$":
+                at, was = _anchored_at(r, meter, at)
             if at is not None and pct is not None and pct >= MIN_PCT and at > 0:
                 out[meter].append(100.0 * at / pct)
+                if anchors is not None:
+                    anchors.setdefault(meter, []).append(was)
                 if policies is not None:
                     policies.setdefault(meter, []).append(r.get("policy") or None)
                 if instants is not None:
@@ -1577,15 +1606,25 @@ def resolve_cap(kind, rows, use_cached=True, samples=None):
         med = v[len(v) // 2] if len(v) % 2 else (v[len(v) // 2 - 1] + v[len(v) // 2]) / 2
         return med, (f"differential of {len(v)} reading pair(s) -- zero-point "
                      f"independent{stale(dpol.get(kind, []))}"), True
-    ipol, iat = {}, {}
-    caps = implied_caps(rows, policies=ipol, instants=iat)[kind]
+    ipol, iat, ianc = {}, {}, {}
+    caps = implied_caps(rows, policies=ipol, instants=iat, anchored=True,
+                        anchors=ianc)[kind]
     if caps:
+        na = sum(1 for x in ianc.get(kind, []) if x)
+        if na == len(caps):
+            zero = ("METER-anchored (each reading's fitted meter offset subtracted), "
+                    "so valid after an out-of-band reset")
+        else:
+            zero = ("assumes the meter zeroed at the week open; wrong after an "
+                    "out-of-band reset"
+                    + (f" ({na} of {len(caps)} reading(s) are meter-anchored; the rest "
+                       f"predate the meter_off$ column, saw no reset or had no exact "
+                       f"offset, and may read high)" if na else ""))
         regime = _regime_note(iat.get(kind, []))
         caps = sorted(caps)
         med = caps[len(caps) // 2] if len(caps) % 2 else (caps[len(caps) // 2 - 1] + caps[len(caps) // 2]) / 2
-        return med, (f"median of {len(caps)} single reading(s) -- ABSOLUTE, assumes the "
-                     f"meter zeroed at the week open; wrong after an out-of-band "
-                     f"reset{regime}{stale(ipol.get(kind, []))}"), True
+        return med, (f"median of {len(caps)} single reading(s) -- ABSOLUTE, {zero}"
+                     f"{regime}{stale(ipol.get(kind, []))}"), True
     # FALLBACK is the most common path of all -- it is what a freshly bootstrapped machine
     # uses -- and both of its figures were measured under the pre-#256 dedup, so it gets
     # the disclosure too rather than being the one branch with none.
@@ -2274,18 +2313,12 @@ MIN_PCT = 5.0   # below this, spend/(pct/100) amplifies rounding in the percenta
                 # into hundreds of dollars of implied cap -- record it, don't imply from it
 
 
-def _ensure_policy_column():
-    """Give an existing readings table a `policy` column -- HEADER ONLY.
+def _ensure_column(col):
+    """Give an existing readings table a `col` column -- HEADER ONLY.
 
-    A row appended with a twelfth field that the header does not name is unreadable: the
-    parser resolves by name, so the stamp would be written and never seen, and the straddle
-    guard in `differential_caps` would never fire. The header therefore has to move before
-    the first stamped row lands.
-
-    The rows already on file are NOT rewritten. An empty policy cell is exactly the true
-    statement about them -- measured under the first-occurrence dedup -- and read_readings
-    reads a short row's missing cell as None, which is what the guard compares. Annotating
-    the historical rows is a maintainer's call (#260), not a side effect of appending one.
+    The parser resolves cells by header name, so a row carrying a field the header does
+    not name would be written and never read; the header moves first. Rows already on
+    file are not rewritten: their missing cell reads as None ("not measured").
     """
     if not READINGS.exists():
         return
@@ -2294,9 +2327,9 @@ def _ensure_policy_column():
                    if ln.startswith("|") and "week-close" in ln), None)
     if hdr_at is None:
         return
-    if "policy" in [x.strip() for x in lines[hdr_at].strip().strip("|").split("|")]:
+    if col in [x.strip() for x in lines[hdr_at].strip().strip("|").split("|")]:
         return
-    lines[hdr_at] = lines[hdr_at].rstrip() + " policy |"
+    lines[hdr_at] = lines[hdr_at].rstrip() + f" {col} |"
     sep = hdr_at + 1
     if sep < len(lines) and lines[sep].startswith("|") and set(lines[sep].strip()) <= set("-:| "):
         lines[sep] = lines[sep].rstrip() + "---|"
@@ -2316,6 +2349,25 @@ def _ensure_policy_column():
     tmp = READINGS.with_suffix(READINGS.suffix + ".tmp")
     tmp.write_text("\n".join(lines) + "\n")
     tmp.replace(READINGS)
+
+
+def _ensure_policy_column():
+    """Give an existing readings table a `policy` column -- HEADER ONLY.
+
+    A row appended with a twelfth field that the header does not name is unreadable: the
+    parser resolves by name, so the stamp would be written and never seen, and the straddle
+    guard in `differential_caps` would never fire. The header therefore has to move before
+    the first stamped row lands.
+
+    The rows already on file are NOT rewritten. An empty policy cell is exactly the true
+    statement about them -- measured under the first-occurrence dedup -- and read_readings
+    reads a short row's missing cell as None, which is what the guard compares. Annotating
+    the historical rows is a maintainer's call (#260), not a side effect of appending one.
+    The same holds for the `meter_off$` columns (see `record`): an absent cell is None,
+    i.e. "not measured", and absolute caps keep their week-anchored behaviour for the row.
+    """
+    for col in ("policy", "meter_off$", "meter_off_fable$"):
+        _ensure_column(col)
 
 
 def record(all_pct, fable_pct, note):
@@ -2341,6 +2393,20 @@ def record(all_pct, fable_pct, note):
     tot = scan(wk)
     at = now.astimezone(PT).isoformat(timespec="minutes")
     all_at, fable_at = tot.get("all", 0.0), tot.get("fable", 0.0)
+    # The meter's own zero is not the week open after an out-of-band reset, so `all_at`
+    # overstates what the meter counts by the spend it forgot. `all$` / `fable$` keep their
+    # WEEK-anchored meaning (differentials subtract two rows' columns; changing the basis of
+    # new rows only would corrupt every pair spanning old and new). The offset is written
+    # alongside as its own columns, and meter-anchored spend is `all$ - meter_off$`.
+    # Only a FITTED reset is a measured anchor. meter_offset also answers (0, 0, exact)
+    # with no note when it saw no reset -- no desktop samples this week, or one unbroken
+    # segment, which cannot rule out a reset before the first sample. That is "not
+    # measured", not "verified zero", so it gets its own cell (`unk`, which parses as
+    # absent) and the row keeps the week-open assumption and its disclosure.
+    off_all, off_fbl, _z, off_note, off_exact = meter_offset(wk)
+    fitted = off_exact and bool(off_note)
+    off_cells = ("n/a | n/a" if not off_exact
+                 else f"{off_all:.2f} | {off_fbl:.2f}" if fitted else "unk | unk")
 
     READINGS.parent.mkdir(parents=True, exist_ok=True)
     if not READINGS.exists():
@@ -2355,6 +2421,15 @@ def record(all_pct, fable_pct, note):
             "  are ~97% of all tokens, so this differs from dollars by roughly 10x.\n"
             "- `all_ieq` / `fable_ieq` — input-equivalent tokens: the same cache/output\n"
             "  weighting as dollars, but blind to the per-model price multiplier.\n\n"
+            "- `meter_off$` / `meter_off_fable$` — dollars of `all$` / `fable$` that the\n"
+            "  meter had already FORGOTTEN (an out-of-band reset zeroed it mid-week), from\n"
+            "  `meter_offset`. `all$ - meter_off$` is the spend the METER counts; use it for\n"
+            "  an ABSOLUTE cap. A number is written only for a reset found in the desktop\n"
+            "  samples and fitted; `n/a` = a reset whose offset could not be fitted; `unk` =\n"
+            "  no reset seen (no samples, or none detected), which does not rule one out; an\n"
+            "  absent cell = row predates the columns. `n/a`, `unk` and absent rows keep the\n"
+            "  week-open assumption. `all$` / `fable$` stay week-anchored so differentials\n"
+            "  keep cancelling.\n\n"
             "Implied cap = measure / (pct/100). The unit the meter really counts is the\n"
             "one whose implied cap stays STABLE across readings taken at different model\n"
             "mixes; the others swing. `usage-pace.py --units` does that comparison, and\n"
@@ -2362,15 +2437,16 @@ def record(all_pct, fable_pct, note):
             "Several rows per week is better than one — each is an independent estimate,\n"
             "and two readings bracketing a stretch of known model mix are stronger still.\n\n"
             "| week-close | read at | all% | fable% | all$ | fable$ | all_tok | fable_tok "
-            "| all_ieq | fable_ieq | note | policy |\n"
-            "|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+            "| all_ieq | fable_ieq | note | policy "
+            "| meter_off$ | meter_off_fable$ |\n"
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
     _ensure_policy_column()
     with open(READINGS, "a") as fh:
         fh.write(f"| {wk} | {at} | {all_pct:g}% | {fable_pct:g}% | "
                  f"{all_at:.2f} | {fable_at:.2f} | "
                  f"{tot.get('all_raw', 0):.0f} | {tot.get('fable_raw', 0):.0f} | "
                  f"{tot.get('all_ieq', 0):.0f} | {tot.get('fable_ieq', 0):.0f} | "
-                 f"{note.replace('|', ' ')} | {COST_POLICY} |\n")
+                 f"{note.replace('|', ' ')} | {COST_POLICY} | {off_cells} |\n")
 
     try:
         (HIST / f"READING-DUE-{wk}").unlink()
@@ -2378,14 +2454,29 @@ def record(all_pct, fable_pct, note):
         pass
 
     print(f"recorded: week {wk} at {at}")
-    for name, pct, at_ in (("all-models", all_pct, all_at), ("fable", fable_pct, fable_at)):
+    for name, pct, at_, off in (("all-models", all_pct, all_at, off_all),
+                                ("fable", fable_pct, fable_at, off_fbl)):
         if pct < MIN_PCT or at_ <= 0:
             why = (f"under {MIN_PCT:g}% — too little signal" if pct < MIN_PCT
                    else "no spend recorded at this instant")
             print(f"  {name:11s} {pct:g}% of cap, ${at_:,.2f} spent  -> no cap implied "
                   f"({why}; the row is still recorded)")
+        elif not off_exact:
+            print(f"  {name:11s} {pct:g}% of cap, ${at_:,.2f} week spend  -> no "
+                  f"meter-anchored cap implied ({off_note})")
+        elif not fitted:
+            print(f"  {name:11s} {pct:g}% of cap, ${at_:,.2f} week spend  -> cap "
+                  f"~${100*at_/pct:,.0f} (no reset seen in the desktop samples: assumes "
+                  f"the meter zeroed at the week open)")
+        elif at_ - off <= 0:
+            print(f"  {name:11s} {pct:g}% of cap, ${at_:,.2f} spent  -> no cap implied "
+                  f"(the whole week's spend precedes the meter's zero)")
         else:
-            print(f"  {name:11s} {pct:g}% of cap, ${at_:,.2f} spent  -> cap ~${100*at_/pct:,.0f}")
+            m = at_ - off
+            extra = (f" (${at_:,.2f} week spend - ${off:,.2f} the meter forgot)"
+                     if off > 0 else "")
+            print(f"  {name:11s} {pct:g}% of cap, ${m:,.2f} meter-anchored{extra}  "
+                  f"-> cap ~${100*m/pct:,.0f}")
     rows = read_readings()
     n = sum(1 for r in rows if r["week"] == wk)
     if n > 1:
@@ -2613,18 +2704,23 @@ def main():
                 print(f"  {k:6s} ${cap:,.0f}  ({basis})")
             return 0
         caps = implied_caps(rows)
-        def cap_cell(pct, at_):
+        def cap_cell(pct, at_, r=None, meter="all"):
+            # `*` = meter-anchored (recorded offset subtracted); see `_anchored_at`.
+            at_, was = _anchored_at(r, meter, at_) if r else (at_, False)
             if pct < MIN_PCT or at_ <= 0:
                 return "n/a"
-            return f"${100 * at_ / pct:,.0f}"
+            return f"${100 * at_ / pct:,.0f}" + ("*" if was else "")
 
         print(f"{'week':12}{'read at':18}{'all%':>6}{'all$':>10}{'-> cap':>11}"
               f"{'fbl%':>7}{'fbl$':>9}{'-> cap':>11}")
         for r in rows:
             print(f"{r['week']:12}{r['at'][:16]:18}{r['all_pct']:5.0f}%{r['all_at']:10,.0f}"
-                  f"{cap_cell(r['all_pct'], r['all_at']):>11}"
+                  f"{cap_cell(r['all_pct'], r['all_at'], r, 'all'):>11}"
                   f"{r['fable_pct']:6.0f}%{r['fable_at']:9,.0f}"
-                  f"{cap_cell(r['fable_pct'], r['fable_at']):>11}")
+                  f"{cap_cell(r['fable_pct'], r['fable_at'], r, 'fable'):>11}")
+        if any(r.get("off_all") is not None or r.get("off_fable") is not None for r in rows):
+            print("  * cap from METER-anchored spend (week spend minus the row's meter_off$); "
+                  "rows without * are week-anchored")
         dcaps, dnotes = differential_caps(rows)
         print()
         print("DIFFERENTIAL — cancels the meter's zero point, so an out-of-band reset")
