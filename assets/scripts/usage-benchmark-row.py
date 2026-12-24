@@ -129,7 +129,7 @@ W_IN, W_CR, W_CW, W_OUT = 1.0, 0.1, 2.0, 5.0
 # them is `reference-figures` in assets/AGENTS.md (machine: ~/.fleet/AGENTS.md,
 # loaded through family adapters). A figure stops nothing.
 TIER_FIGURES = {"low": Decimal("15"), "medium": Decimal("15"),
-                "high-single": Decimal("30"), "high-panel": Decimal("45")}
+                "high-single": Decimal("45"), "high-panel": Decimal("45")}
 OVER_FACTOR = Decimal("1.5")   # a package past this multiple of its figure says why
 CENT = Decimal("0.01")
 
