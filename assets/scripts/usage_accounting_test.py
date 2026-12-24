@@ -3447,12 +3447,20 @@ class CodexHostedSessionTests(ScanFixture):
         cp = run("usage-checkpoint.py", "--session", SPLIT)
         self.assertEqual(cp.returncode, 0, cp.stderr)
         self.assertNotIn("host", json.loads(cp.stdout))
-        for script, args in (("usage-benchmark-row.py", (str(self.rollout),)),
-                             ("usage-checkpoint.py", ("--session", str(self.rollout)))):
-            done = run(script, *args)
-            self.assertEqual(done.returncode, 1)
-            self.assertIn("cp assets/scripts/codex_usage.py", done.stderr)
-            self.assertEqual(done.stdout, "")
+        # Without codex_usage.py the host is still classified by usage_accounting.py: a rollout
+        # renamed away from `rollout-*` (content) or kept under CODEX_HOME/sessions (place) is
+        # a REFUSE too, never an empty Claude checkpoint.
+        renamed = self.root / "copied-session.jsonl"
+        shutil.copy(self.FIXTURE, renamed)
+        placed = self.day / "session.jsonl"
+        shutil.copy(self.FIXTURE, placed)
+        for src in (self.rollout, renamed, placed):
+            for script, args in (("usage-benchmark-row.py", (str(src),)),
+                                 ("usage-checkpoint.py", ("--session", str(src)))):
+                done = run(script, *args)
+                self.assertEqual(done.returncode, 1, (script, src.name, done.stdout))
+                self.assertIn("cp assets/scripts/codex_usage.py", done.stderr)
+                self.assertEqual(done.stdout, "")
 
     def test_invalid_rollout_is_never_reclassified_as_claude(self):
         bad = self.day / "rollout-2030-01-02T06-00-00-cdx-badlead-0003.jsonl"

@@ -123,6 +123,9 @@ skill-templates#254, #377.
 import json, glob, math, os, re, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from usage_accounting import (RATE_CARD_VERSION, Responses, codex_home, is_codex_rollout, record_problem,
+                              price_usage, session_child_files, session_subagent_roots,
+                              split_project_dirs, usage_counter)
 try:
     import codex_usage
 except ModuleNotFoundError as _exc:     # a Claude-only install has no Codex support module
@@ -131,8 +134,6 @@ except ModuleNotFoundError as _exc:     # a Claude-only install has no Codex sup
     codex_usage = None
 CODEX_HINT = ("Codex support needs codex_usage.py beside this script: "
               "cp assets/scripts/codex_usage.py ~/.claude/scripts/")
-from usage_accounting import (RATE_CARD_VERSION, Responses, record_problem, price_usage, session_child_files,
-                              session_subagent_roots, split_project_dirs, usage_counter)
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -255,11 +256,11 @@ def pick_transcript(a):
         if a.endswith(".jsonl") and os.path.exists(a):
             # The host is decided by name or place, not by what the first line parses to:
             # a rollout with a bad leading line is a REFUSE, never read as Claude.
-            if codex_usage is not None:
-                return a, "argv path", "codex" if codex_usage.is_rollout(a) else "claude"
-            if os.path.basename(a).startswith("rollout-"):
+            if not is_codex_rollout(a):
+                return a, "argv path", "claude"
+            if codex_usage is None:
                 die(CODEX_HINT)
-            return a, "argv path", "claude"
+            return a, "argv path", "codex"
         hits = glob.glob(os.path.join(PROJECTS_GLOB, "*", f"{a}*.jsonl"))
         rollouts = codex_usage.find_rollouts(a, prefix=True) if codex_usage is not None else []
         if hits and rollouts:
@@ -272,7 +273,7 @@ def pick_transcript(a):
             return one_rollout(a, rollouts), f"argv {a!r} (Codex rollout)", "codex"
         if hits:
             return newest_unambiguous(a, hits, f"argv {a!r}") + ("claude",)
-        where = ("~/.claude/projects and " + codex_usage.codex_home() + "/sessions"
+        where = ("~/.claude/projects and " + codex_home() + "/sessions"
                  if codex_usage is not None else "~/.claude/projects")
         die(f"no transcript matching {a!r} (looked in {where}). Pass a session id or a .jsonl path.")
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()

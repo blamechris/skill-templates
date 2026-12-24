@@ -31,8 +31,9 @@ from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from usage_accounting import (RATE_CARD_VERSION, Responses, record_problem, price_usage, session_child_files,
-                              session_subagent_roots, split_project_dirs, token_split)
+from usage_accounting import (RATE_CARD_VERSION, Responses, is_codex_rollout, record_problem, price_usage,
+                              session_child_files, session_subagent_roots, split_project_dirs,
+                              token_split)
 
 try:
     import codex_usage
@@ -76,7 +77,7 @@ def minimal_record(item, key):
 def resolve_session(value):
     """(path, host). The host comes from HOW the path was found: a hit from the Codex
     lookup is Codex, full stop; an explicit path is Codex by name or place (see
-    codex_usage.is_rollout), so a rollout with a bad leading line is a REFUSE later,
+    usage_accounting.is_codex_rollout), so a rollout with a bad leading line is a REFUSE later,
     never reclassified as a Claude transcript."""
     value = value or os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
     if not value:
@@ -87,11 +88,11 @@ def resolve_session(value):
         # checkpoint is absolute whatever the cwd (#397). Never normalised: `lnk/..` through
         # a symlink names a different file once `..` is collapsed lexically.
         path = path if path.is_absolute() else Path(os.getcwd()) / path
-        if codex_usage is not None:
-            return path, "codex" if codex_usage.is_rollout(path) else "claude"
-        if path.name.startswith("rollout-"):
+        if not is_codex_rollout(path):
+            return path, "claude"
+        if codex_usage is None:
             raise ValueError(CODEX_HINT)
-        return path, "claude"
+        return path, "codex"
     if any(c in value for c in "*?["):
         raise ValueError("wildcard session ID refused")
     rollouts = codex_usage.find_rollouts(value) if codex_usage is not None else []

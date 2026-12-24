@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Read explicit Codex-shaped JSONL fixtures; never discover sessions or write state.
+"""Read Codex rollout JSONL: an explicit path, or one found by id under CODEX_HOME. Never
+writes state.
 
 Experimental counter contract, validated with invented fixtures only. This is not
 Claude accounting, a pricing source, or evidence of complete live Codex coverage.
@@ -10,8 +11,17 @@ import hashlib
 import json
 import os
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
+
+# The host classifier lives in usage_accounting.py, which every install copies, so a caller
+# without this module can still tell a rollout from a Claude transcript (#411). Appended, not
+# prepended: a caller that already chose its usage_accounting must keep it.
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.append(_HERE)
+from usage_accounting import codex_home, is_codex_rollout as is_rollout  # noqa: E402
 
 REQUIRED = ("input_tokens", "output_tokens", "total_tokens")
 OPTIONAL = ("cached_input_tokens", "reasoning_output_tokens")
@@ -195,10 +205,6 @@ def report(paths, texts=None):
 ROLLOUT_NAME = re.compile(r"^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-([A-Za-z0-9_-]{1,128})\.jsonl$")
 
 
-def codex_home():
-    return os.environ.get("CODEX_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".codex")
-
-
 def find_rollouts(session_id, prefix=False):
     """Rollout files under CODEX_HOME whose id is `session_id` (or starts with it, for a
     short id when `prefix`). Sorted; empty when there is no sessions dir at all."""
@@ -209,31 +215,6 @@ def find_rollouts(session_id, prefix=False):
         if match and (match.group(1) == session_id or (prefix and match.group(1).startswith(session_id))):
             hits.append(found)
     return sorted(hits)
-
-
-def is_rollout(path):
-    """True for a Codex rollout, decided WITHOUT trusting the file's content alone: a name
-    `rollout-*.jsonl`, a place under CODEX_HOME/sessions, or a first record that is a
-    `session_meta`. A malformed first line must not turn a rollout into a Claude
-    transcript, so a name or place match wins over what the content parses to."""
-    p = Path(path)
-    if p.name.startswith("rollout-") and p.suffix == ".jsonl":
-        return True
-    try:
-        sessions = Path(codex_home(), "sessions").resolve()
-        if sessions in p.resolve().parents:
-            return True
-    except (OSError, ValueError):
-        pass
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if line.strip():
-                    record = json.loads(line)
-                    return isinstance(record, dict) and record.get("type") == "session_meta"
-    except (OSError, ValueError):
-        pass
-    return False
 
 
 MAX_ROLLOUT_BYTES = 256 * 1024 * 1024
