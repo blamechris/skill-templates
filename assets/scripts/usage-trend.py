@@ -108,7 +108,15 @@ def rates(model):
     return float(rate[0]), float(rate[1])
 
 
+# Mythos shares Fable's meter, as in usage-pace.py; without the alias a priced Mythos
+# response lands in "other" and the Fable figures read low.
+TIER_ALIASES = {"mythos": "fable"}
+
+
 def tier(model):
+    for alias, t in TIER_ALIASES.items():
+        if alias in model:
+            return t
     for t in TIERS:
         if t in model:
             return t

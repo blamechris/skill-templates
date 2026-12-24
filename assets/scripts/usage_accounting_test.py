@@ -152,6 +152,12 @@ class UsageAccountingTests(unittest.TestCase):
                 self.assertEqual(us["lower_usd"], Decimal(expected) * Decimal("1.1"))
                 unknown = price_usage(one_million_each("not_available"), model)
                 self.assertTrue(unknown["geography_uncertain"])
+        # Both scripts must tier Mythos with Fable, or its priced spend reads as "other".
+        pace = load("usage_pace_tier_5_2", HERE / "usage-pace.py")
+        trend = load("usage_trend_tier_5_2", HERE / "usage-trend.py")
+        for model in ("claude-fable-5-2", "claude-mythos-5-2", "claude-mythos-5-1"):
+            with self.subTest(tier=model):
+                self.assertEqual((pace.tier(model), trend.tier(model)), ("fable", "fable"))
         fast = price_usage({"output_tokens": 1000000, "speed": "fast",
                             "inference_geo": "global"}, "claude-fable-5-2")
         self.assertEqual(fast["lower_usd"], Decimal(80))
