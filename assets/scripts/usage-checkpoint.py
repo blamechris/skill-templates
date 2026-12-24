@@ -31,9 +31,24 @@ from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import codex_usage
 from usage_accounting import (RATE_CARD_VERSION, Responses, record_problem, price_usage, session_child_files,
                               session_subagent_roots, split_project_dirs, token_split)
+
+try:
+    import codex_usage
+except ModuleNotFoundError as _exc:     # a Claude-only install has no Codex support module
+    if _exc.name != "codex_usage":
+        raise
+    codex_usage = None
+CODEX_HINT = ("Codex support needs codex_usage.py beside this script: "
+              "cp assets/scripts/codex_usage.py ~/.claude/scripts/")
+
+
+def need_codex():
+    if codex_usage is None:
+        raise ValueError(CODEX_HINT)
+    return codex_usage
+
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_5m_tokens",
                 "cache_1h_tokens", "cache_read_input_tokens", "cache_ttl_unknown_tokens")
@@ -59,6 +74,10 @@ def minimal_record(item, key):
 
 
 def resolve_session(value):
+    """(path, host). The host comes from HOW the path was found: a hit from the Codex
+    lookup is Codex, full stop; an explicit path is Codex by name or place (see
+    codex_usage.is_rollout), so a rollout with a bad leading line is a REFUSE later,
+    never reclassified as a Claude transcript."""
     value = value or os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
     if not value:
         raise ValueError("session ID or main .jsonl path required")
@@ -67,45 +86,47 @@ def resolve_session(value):
         # A relative path is joined to the working directory, so every path stored in the
         # checkpoint is absolute whatever the cwd (#397). Never normalised: `lnk/..` through
         # a symlink names a different file once `..` is collapsed lexically.
-        return path if path.is_absolute() else Path(os.getcwd()) / path
+        path = path if path.is_absolute() else Path(os.getcwd()) / path
+        if codex_usage is not None:
+            return path, "codex" if codex_usage.is_rollout(path) else "claude"
+        if path.name.startswith("rollout-"):
+            raise ValueError(CODEX_HINT)
+        return path, "claude"
     if any(c in value for c in "*?["):
         raise ValueError("wildcard session ID refused")
-    rollouts = codex_usage.find_rollouts(value)
+    rollouts = codex_usage.find_rollouts(value) if codex_usage is not None else []
     # The projects dir is escaped: a `[` or `*` in HOME must not turn into a pattern (#397).
     projects = glob.escape(str(Path.home() / ".claude" / "projects"))
     hits = [Path(p) for p in glob.glob(os.path.join(projects, "*", value + ".jsonl"))]
     if hits and rollouts:
         # Never resolved by precedence: a checkpoint under the wrong host is not repairable (#411).
         raise ValueError("session ID matches both a Claude transcript and a Codex rollout; "
-                         "pass an exact path")
+                         "pass the full session id or an exact path")
     if not hits and rollouts:
         if len(rollouts) != 1:
-            raise ValueError("session ID resolves to %d Codex rollouts; pass an exact path" % len(rollouts))
-        return Path(rollouts[0])
+            raise ValueError("session ID resolves to %d Codex rollouts; pass the full session id "
+                             "or an exact path" % len(rollouts))
+        return Path(rollouts[0]), "codex"
     if len(hits) != 1:
         raise ValueError("session ID resolves to %d main transcripts; pass an exact path" % len(hits))
-    return hits[0]
+    return hits[0], "claude"
 
 
 def capture_codex(path, run_id, captured_at, status):
     """A Codex-hosted session's checkpoint (#411). Tokens are the rollout's cumulative
     high-water counters as codex_usage reads them; there is no price source, so cost is
     null and `priced` is false, never zero. `host` marks it so latest_totals keeps it out
-    of every Claude dollar and token total."""
-    session = codex_usage.measure(path)
-    first, last = codex_usage.time_bounds(path)
-    digest = hashlib.sha256()
-    byte_count = 0
-    with path.open("rb") as fh:
-        for raw in fh:
-            digest.update(raw)
-            byte_count += len(raw)
-    return {"run_id": run_id, "session_id": session["session_id"], "captured_at": captured_at,
+    of every Claude dollar and token total. Measurement, timestamps, byte count and hash
+    all come from ONE read of the file (codex_usage.snapshot)."""
+    snap = need_codex().snapshot(path)
+    session = snap["session"]
+    return {"run_id": run_id or session["session_id"], "session_id": session["session_id"],
+            "captured_at": captured_at,
             "status": status, "host": "codex", "rate_card": None, "priced": False,
             "cost_usd": None,
-            "source_coverage": [{"path": str(path), "bytes": byte_count,
-                                 "sha256": digest.hexdigest()}],
-            "first_timestamp": first, "last_timestamp": last,
+            "source_coverage": [{"path": str(path), "bytes": snap["bytes"],
+                                 "sha256": snap["sha256"]}],
+            "first_timestamp": snap["first"], "last_timestamp": snap["last"],
             "observation_count": session["observation_count"],
             "observed_cumulative_usage": session["observed_cumulative_usage"],
             "disjoint_usage": session["disjoint_usage"],
@@ -392,15 +413,14 @@ def main():
         if args.aggregate_dir:
             print(json.dumps(latest_totals(args.aggregate_dir), indent=2))
             return 0
-        path = resolve_session(args.session)
+        path, host = resolve_session(args.session)
         at = args.capture_at or datetime.now(timezone.utc).isoformat()
         instant = datetime.fromisoformat(at.replace("Z", "+00:00"))
         if instant.tzinfo is None:
             raise ValueError("capture timestamp needs a timezone")
         at = instant.astimezone(timezone.utc).isoformat()
-        if codex_usage.is_rollout(path):
-            doc, main_dir = capture_codex(path, args.run_id or codex_usage.measure(path)["session_id"],
-                                          at, args.status), None
+        if host == "codex":
+            doc, main_dir = capture_codex(path, args.run_id, at, args.status), None
         else:
             doc, main_dir = capture_session(path, args.run_id or path.stem, at, args.status)
         if doc.get("quality", {}).get("split_project_dirs"):

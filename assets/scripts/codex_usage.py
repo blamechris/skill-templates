@@ -6,6 +6,7 @@ Claude accounting, a pricing source, or evidence of complete live Codex coverage
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -66,11 +67,14 @@ def _disjoint(usage):
     }
 
 
-def report(paths):
+def report(paths, texts=None):
     """Report one coherent high-water observation per session, never a sum of snapshots.
 
     No cross-session sum: supplied files cannot prove whether parent/fork/child
     counters overlap, or whether other files and sessions are missing.
+
+    `texts` maps a given path to text the caller already read, so a caller that also
+    hashes and timestamps the file measures the very bytes it hashed (one snapshot).
     """
     diagnostics, sessions, session_sources, seen_paths = [], {}, {}, set()
     duplicate_paths = ignored = 0
@@ -86,7 +90,8 @@ def report(paths):
                 duplicate_paths += 1
                 continue
             seen_paths.add(path)
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = (texts[given] if texts is not None
+                     else path.read_text(encoding="utf-8")).splitlines()
         except (OSError, UnicodeError, ValueError):
             problem("unreadable_source", given)
             continue
@@ -207,8 +212,19 @@ def find_rollouts(session_id, prefix=False):
 
 
 def is_rollout(path):
-    """True when the file's first record is a Codex `session_meta`. A Claude transcript
-    never starts with one; an unreadable file is not a rollout."""
+    """True for a Codex rollout, decided WITHOUT trusting the file's content alone: a name
+    `rollout-*.jsonl`, a place under CODEX_HOME/sessions, or a first record that is a
+    `session_meta`. A malformed first line must not turn a rollout into a Claude
+    transcript, so a name or place match wins over what the content parses to."""
+    p = Path(path)
+    if p.name.startswith("rollout-") and p.suffix == ".jsonl":
+        return True
+    try:
+        sessions = Path(codex_home(), "sessions").resolve()
+        if sessions in p.resolve().parents:
+            return True
+    except (OSError, ValueError):
+        pass
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -220,29 +236,29 @@ def is_rollout(path):
     return False
 
 
-def time_bounds(path):
-    """(first, last) `timestamp` strings in the file, or (None, None)."""
-    first = last = None
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            stamp = record.get("timestamp") if isinstance(record, dict) else None
-            if isinstance(stamp, str) and stamp:
-                first = first or stamp
-                last = stamp
-    return first, last
+MAX_ROLLOUT_BYTES = 256 * 1024 * 1024
 
 
-def measure(path):
-    """The one session in the rollout at `path` as codex_usage.report reads it.
+def snapshot(path):
+    """Read the rollout ONCE and derive everything from that buffer: the measured session,
+    first and last timestamp, byte count and sha256. A live append after the read cannot
+    leave a hash or last timestamp that covers usage the measurement never saw.
 
-    Raises ValueError (a REFUSE for the callers) when the file cannot be read as exactly
-    one session with a measured cumulative usage; the message carries diagnostic codes
-    only, never record text."""
-    result = report([path])
+    Raises ValueError (a REFUSE for the callers) when the file is unreadable, over
+    MAX_ROLLOUT_BYTES, or not exactly one session with measured cumulative usage; the
+    message carries diagnostic codes only, never record text."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_ROLLOUT_BYTES + 1)
+    except OSError as exc:
+        raise ValueError("Codex rollout %s is unreadable (%s)" % (path, type(exc).__name__)) from None
+    if len(raw) > MAX_ROLLOUT_BYTES:
+        raise ValueError("Codex rollout %s is over %d bytes" % (path, MAX_ROLLOUT_BYTES))
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        raise ValueError("Codex rollout %s cannot be measured: invalid_utf8" % path) from None
+    result = report([path], texts={path: text})
     if result["diagnostics"]:
         codes = sorted({d["code"] for d in result["diagnostics"]})
         if codes == ["no_measured_usage"]:
@@ -251,7 +267,18 @@ def measure(path):
     sessions = result["sessions"]
     if len(sessions) != 1 or sessions[0]["observed_cumulative_usage"] is None:
         raise ValueError("Codex rollout %s holds no measured token usage" % path)
-    return sessions[0]
+    first = last = None
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        stamp = record.get("timestamp") if isinstance(record, dict) else None
+        if isinstance(stamp, str) and stamp:
+            first = first or stamp
+            last = stamp
+    return {"session": sessions[0], "first": first, "last": last, "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def main(argv=None):

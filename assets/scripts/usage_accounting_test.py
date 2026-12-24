@@ -3425,6 +3425,124 @@ class CodexHostedSessionTests(ScanFixture):
         self.assertEqual(done.stdout, "")
 
 
+    # ---- review round 1 (#545): install gap, host provenance, one-read snapshot, bucket rules
+
+    def test_claude_only_install_works_without_codex_usage(self):
+        """An install of just the two scripts and the engine, no repo on PYTHONPATH, still
+        gives a Claude row and checkpoint; a Codex input is a REFUSE naming the missing file."""
+        install = self.root / "install"
+        install.mkdir()
+        for name in ("usage-benchmark-row.py", "usage-checkpoint.py", "usage_accounting.py"):
+            shutil.copy(HERE / name, install / name)
+        write_records(self.projects / "-demo" / (SPLIT + ".jsonl"), [priced_parent("p1")])
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        env["PATH"] = "/usr/bin:/bin"
+        def run(script, *args):
+            return subprocess.run([sys.executable, "-B", str(install / script), *args],
+                                  capture_output=True, text=True, env=env, cwd=str(self.root))
+        row = run("usage-benchmark-row.py", SPLIT)
+        self.assertEqual(row.returncode, 0, row.stderr)
+        self.assertTrue(row.stdout.startswith("| "))
+        self.assertNotIn("host:", row.stdout)
+        cp = run("usage-checkpoint.py", "--session", SPLIT)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertNotIn("host", json.loads(cp.stdout))
+        for script, args in (("usage-benchmark-row.py", (str(self.rollout),)),
+                             ("usage-checkpoint.py", ("--session", str(self.rollout)))):
+            done = run(script, *args)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("cp assets/scripts/codex_usage.py", done.stderr)
+            self.assertEqual(done.stdout, "")
+
+    def test_invalid_rollout_is_never_reclassified_as_claude(self):
+        bad = self.day / "rollout-2030-01-02T06-00-00-cdx-badlead-0003.jsonl"
+        bad.write_text("{not json\n" + self.FIXTURE.read_text())
+        out = self.root / "ck"
+        for ref in (str(bad), "cdx-badlead-0003"):
+            done = self.run_checkpoint("--session", ref, "--out-dir", str(out))
+            self.assertEqual(done.returncode, 1, ref)
+            self.assertIn("REFUSE: Codex rollout", done.stderr)
+            self.assertIn("malformed_json", done.stderr)
+            self.assertNotIn("{not json", done.stderr)
+            self.assertEqual(done.stdout, "")
+            row = self.run_row(ref)
+            self.assertEqual(row.returncode, 1, ref)
+            self.assertIn("malformed_json", row.stderr)
+            self.assertEqual(row.stdout, "")
+        self.assertFalse(out.exists())     # nothing was written, so nothing can be aggregated
+
+    def test_snapshot_derives_everything_from_one_read(self):
+        before = self.FIXTURE.read_bytes()
+        original = codex_usage.report
+        def appending_report(paths, texts=None):
+            result = original(paths, texts=texts)
+            with open(paths[0], "a") as fh:     # a live writer lands a record mid-capture
+                fh.write(json.dumps({"timestamp": "2030-01-02T09:00:00.000Z", "type": "event_msg",
+                    "payload": {"type": "token_count", "info": {"total_token_usage": {
+                        "input_tokens": 900, "output_tokens": 100, "total_tokens": 1000}}}}) + "\n")
+            return result
+        with mock.patch.object(codex_usage, "report", appending_report):
+            snap = codex_usage.snapshot(str(self.rollout))
+        self.assertEqual(snap["bytes"], len(before))
+        self.assertEqual(snap["sha256"], hashlib.sha256(before).hexdigest())
+        self.assertEqual(snap["last"], "2030-01-02T04:30:00.000Z")
+        self.assertEqual(snap["session"]["observed_cumulative_usage"]["total_tokens"], 300)
+
+    def _capture(self, out, *args):
+        done = self.run_checkpoint("--session", self.SID, "--out-dir", str(out), *args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return Path(done.stdout.strip())
+
+    def _aggregate(self, out):
+        done = subprocess.run([sys.executable, str(HERE / "usage-checkpoint.py"),
+                               "--aggregate-dir", str(out)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_codex_bucket_latest_only_never_summed(self):
+        out = self.root / "ck"
+        self._capture(out, "--run-id", "run-a", "--capture-at", "2030-01-02T05:00:00Z")
+        with self.rollout.open("a") as fh:
+            fh.write(json.dumps({"timestamp": "2030-01-02T06:00:00.000Z", "type": "event_msg",
+                "payload": {"type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": 350, "cached_input_tokens": 150, "output_tokens": 50,
+                    "reasoning_output_tokens": 20, "total_tokens": 400}}}}) + "\n")
+        self._capture(out, "--run-id", "run-a", "--status", "final", "--capture-at", "2030-01-02T07:00:00Z")
+        agg = self._aggregate(out)
+        self.assertEqual(agg["codex_sessions_excluded_from_totals"], 1)
+        (item,) = agg["codex_sessions"]
+        self.assertEqual((item["status"], item["observed_cumulative_usage"]["total_tokens"]), ("final", 400))
+        self.assertEqual(agg["sessions"], 0)
+
+    def test_codex_bucket_equal_timestamp_prefers_final(self):
+        out = self.root / "ck"
+        path = self._capture(out, "--run-id", "run-a", "--capture-at", "2030-01-02T05:00:00Z")
+        doc = json.loads(path.read_text())
+        doc["status"] = "final"
+        doc["observed_cumulative_usage"] = dict(doc["observed_cumulative_usage"], total_tokens=999)
+        (out / "tie-final.json").write_text(json.dumps(doc))
+        (item,) = self._aggregate(out)["codex_sessions"]
+        self.assertEqual((item["status"], item["observed_cumulative_usage"]["total_tokens"]), ("final", 999))
+
+    def test_codex_bucket_separate_run_ids_stay_separate(self):
+        out = self.root / "ck"
+        self._capture(out, "--run-id", "run-a", "--capture-at", "2030-01-02T05:00:00Z")
+        self._capture(out, "--run-id", "run-b", "--capture-at", "2030-01-02T05:00:01Z")
+        agg = self._aggregate(out)
+        self.assertEqual(agg["codex_sessions_excluded_from_totals"], 2)
+        self.assertEqual([c["run_id"] for c in agg["codex_sessions"]], ["run-a", "run-b"])
+
+    def test_codex_checkpoint_never_overwrites(self):
+        out = self.root / "ck"
+        args = ("--run-id", "run-a", "--capture-at", "2030-01-02T05:00:00Z")
+        first = self._capture(out, *args)
+        text = first.read_text()
+        done = self.run_checkpoint("--session", self.SID, "--out-dir", str(out), *args)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("REFUSE:", done.stderr)
+        self.assertEqual(first.read_text(), text)
+
+
 class CodexFixtureUsageTests(unittest.TestCase):
     """Invented counter records only; no Codex home or real sessions are read."""
 

@@ -123,7 +123,14 @@ skill-templates#254, #377.
 import json, glob, math, os, re, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import codex_usage
+try:
+    import codex_usage
+except ModuleNotFoundError as _exc:     # a Claude-only install has no Codex support module
+    if _exc.name != "codex_usage":
+        raise
+    codex_usage = None
+CODEX_HINT = ("Codex support needs codex_usage.py beside this script: "
+              "cp assets/scripts/codex_usage.py ~/.claude/scripts/")
 from usage_accounting import (RATE_CARD_VERSION, Responses, record_problem, price_usage, session_child_files,
                               session_subagent_roots, split_project_dirs, usage_counter)
 from datetime import datetime
@@ -246,25 +253,33 @@ def pick_transcript(a):
         if not a.strip() or any(c in a for c in "*?["):
             die(f"invalid session-id argument {a!r} — pass a real id or a .jsonl path.")
         if a.endswith(".jsonl") and os.path.exists(a):
-            return a, "argv path"
+            # The host is decided by name or place, not by what the first line parses to:
+            # a rollout with a bad leading line is a REFUSE, never read as Claude.
+            if codex_usage is not None:
+                return a, "argv path", "codex" if codex_usage.is_rollout(a) else "claude"
+            if os.path.basename(a).startswith("rollout-"):
+                die(CODEX_HINT)
+            return a, "argv path", "claude"
         hits = glob.glob(os.path.join(PROJECTS_GLOB, "*", f"{a}*.jsonl"))
-        rollouts = codex_usage.find_rollouts(a, prefix=True)
+        rollouts = codex_usage.find_rollouts(a, prefix=True) if codex_usage is not None else []
         if hits and rollouts:
             # One id naming a Claude transcript AND a Codex rollout is never resolved by
             # precedence: a row under the wrong host is the corrupted column again (#411).
             die(f"{a!r} matches both a Claude transcript and a Codex rollout — pass a "
-                ".jsonl path. Candidates:\n" + "\n".join(f"  {h}" for h in sorted(hits) + rollouts))
+                ".jsonl path or the full session id. Candidates:\n"
+                + "\n".join(f"  {h}" for h in sorted(hits) + rollouts))
         if rollouts:
-            return one_rollout(a, rollouts), f"argv {a!r} (Codex rollout)"
+            return one_rollout(a, rollouts), f"argv {a!r} (Codex rollout)", "codex"
         if hits:
-            return newest_unambiguous(a, hits, f"argv {a!r}")
-        die(f"no transcript matching {a!r} (looked in ~/.claude/projects and "
-            f"{codex_usage.codex_home()}/sessions). Pass a session id or a .jsonl path.")
+            return newest_unambiguous(a, hits, f"argv {a!r}") + ("claude",)
+        where = ("~/.claude/projects and " + codex_usage.codex_home() + "/sessions"
+                 if codex_usage is not None else "~/.claude/projects")
+        die(f"no transcript matching {a!r} (looked in {where}). Pass a session id or a .jsonl path.")
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
     if sid:
         hits = glob.glob(os.path.join(PROJECTS_GLOB, "*", f"{sid}*.jsonl"))
         if hits:
-            return newest_unambiguous(sid, hits, f"$CLAUDE_CODE_SESSION_ID={sid[:8]}")
+            return newest_unambiguous(sid, hits, f"$CLAUDE_CODE_SESSION_ID={sid[:8]}") + ("claude",)
         # Set but unresolvable is NOT a licence to guess: falling through to a
         # mtime heuristic here is exactly how a row gets another session's id.
         die(f"CLAUDE_CODE_SESSION_ID={sid!r} is set but no transcript matches it. "
@@ -449,11 +464,13 @@ def codex_row(path, how, tier):
     columns that are Claude effective units (turns, eff, out, eff/turn) are `n/a` too,
     since Codex counters are a cumulative total with no per-turn record to weight. The
     session's tokens go to stderr. The host is named in the note column."""
+    if codex_usage is None:
+        die(CODEX_HINT)
     try:
-        session = codex_usage.measure(path)
-        t0, t1 = codex_usage.time_bounds(path)
+        snap = codex_usage.snapshot(path)    # one read: usage and timestamps agree
     except (OSError, ValueError) as e:
         die(str(e))
+    session, t0, t1 = snap["session"], snap["first"], snap["last"]
     if not (t0 and t1):
         die(f"no timestamps in {path}")
     try:
@@ -487,8 +504,8 @@ def codex_row(path, how, tier):
 
 
 target, tier = parse_args(sys.argv[1:])
-path, how = pick_transcript(target)
-if codex_usage.is_rollout(path):
+path, how, host = pick_transcript(target)
+if host == "codex":
     codex_row(path, how, tier)
 n = 0; eff = 0.0; out = 0; t0 = t1 = None
 selected = Responses()

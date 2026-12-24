@@ -248,7 +248,7 @@ together per machine because End step 1 and `/next` use the same installed copie
 ```bash
 mkdir -p ~/.claude/scripts ~/.claude/usage-history
 cp assets/scripts/session-seed.py assets/scripts/session-pulse.py assets/scripts/usage-benchmark-row.py \
-   assets/scripts/usage-checkpoint.py assets/scripts/usage_accounting.py \
+   assets/scripts/usage-checkpoint.py assets/scripts/usage_accounting.py assets/scripts/codex_usage.py \
    assets/scripts/usage-pace.py assets/scripts/usage-trend.py assets/scripts/filed-from.py \
    assets/scripts/review-result.py assets/scripts/rework-lag.py \
    assets/scripts/session-distill.py assets/scripts/pr-record.py \
