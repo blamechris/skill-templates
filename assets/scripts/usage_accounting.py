@@ -6,7 +6,7 @@ from decimal import Decimal
 from datetime import datetime
 from pathlib import Path
 
-RATE_CARD_VERSION = "anthropic-standard-global-2026-12-16-geo-bounds"
+RATE_CARD_VERSION = "anthropic-standard-global-2026-12-24-geo-bounds"
 # USD per million: uncached input, output, 5m write, 1h write, cache read.
 RATES = {
     "claude-opus-5-5": (4, 20, 5, 8, ".20"),
@@ -15,7 +15,10 @@ RATES = {
     "claude-haiku-4-5-20251001": (1, 5, "1.25", 2, ".10"),
     "claude-haiku-4-5": (1, 5, "1.25", 2, ".10"),
     "claude-opus-5": (5, 25, "6.25", 10, ".50"),
+    "claude-fable-5-2": (8, 40, 10, 16, ".20"),
+    "claude-mythos-5-2": (8, 40, 10, 16, ".20"),
     "claude-fable-5-1": (10, 50, "12.50", 20, ".25"),
+    "claude-mythos-5-1": (10, 50, "12.50", 20, ".25"),
     "claude-fable-5": (10, 50, "12.50", 20, 1),
     "claude-mythos-1": (10, 50, "12.50", 20, 1),
     "claude-sonnet-4-5": (3, 15, "3.75", 6, ".30"),
@@ -30,7 +33,8 @@ RATES = {
 RATES = {model: tuple(Decimal(str(v)) for v in values) for model, values in RATES.items()}
 US_PREMIUM_MODELS = {
     "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5", "claude-sonnet-5-5",
-    "claude-fable-5", "claude-fable-5-1", "claude-sonnet-4-6",
+    "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2",
+    "claude-mythos-5-1", "claude-mythos-5-2", "claude-sonnet-4-6",
     "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",
 }
 FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
@@ -87,7 +91,8 @@ def price_usage(usage, model):
         raise ValueError("unsupported inference geography: %s" % geography)
     modifier = Decimal(1)
     if speed == "fast":
-        if model not in ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"):
+        if model not in ("claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
+                         "claude-fable-5-2", "claude-mythos-5-2"):
             raise ValueError("unsupported fast pricing: %s" % model)
         modifier *= 2
     if service_tier == "batch":
