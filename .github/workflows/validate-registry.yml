@@ -21,6 +21,12 @@ on:
   pull_request:
   push:
     branches: [main]
+  # reindex-after-merge.yml dispatches this on its own branch. A PR opened with
+  # the default GITHUB_TOKEN triggers no pull_request run, but GitHub exempts
+  # workflow_dispatch from that guard. A dispatched run's job checks are not
+  # listed on a PR, so `report-dispatched-status` below posts the result as a
+  # commit status, which the PR does list (#189).
+  workflow_dispatch:
 
 # Least privilege: this workflow only reads the checked-out tree.
 permissions:
@@ -1191,3 +1197,34 @@ jobs:
         # byte-exact `set` fixtures, refusals that leave the file untouched, a simulated
         # failed rename and a fake failing `git` on PATH.
         run: ./assets/scripts/plan-status.test.sh
+
+  # #189: checks from a workflow_dispatch run are not listed on a pull request
+  # (GitHub lists only checks from push/pull_request-type events), and they do not
+  # satisfy a required check. A commit status does both. So a dispatched run (the
+  # reindex PR's branch) reports `validate`'s result as a `validate` status on the
+  # commit it checked. pull_request and push runs are untouched: their job check
+  # already shows. Only this job gets `statuses: write`; `validate` keeps
+  # `contents: read`.
+  report-dispatched-status:
+    needs: validate
+    if: always() && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Post the validate result as a commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.validate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          case "$RESULT" in
+            success) state=success; desc="validate-registry passed on this commit (dispatched run)" ;;
+            failure) state=failure; desc="validate-registry failed on this commit (dispatched run)" ;;
+            *)       state=error;   desc="validate-registry did not finish ($RESULT) (dispatched run)" ;;
+          esac
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" \
+            -f state="$state" -f context=validate -f description="$desc" \
+            -f target_url="$RUN_URL" > /dev/null
+          echo "Posted validate=${state} on ${GITHUB_SHA}."
