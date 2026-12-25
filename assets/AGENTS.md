@@ -391,7 +391,7 @@ not be queried; it is not zero and must not be replaced with `0`.
 
 <!--default:reference-figures-->
 Nonblocking cost references for one delivered package are $15 for LOW or
-MEDIUM, $30 for HIGH under the one-reviewer exception, and $45 for HIGH at panel
+MEDIUM, $45 for HIGH under the one-reviewer exception, and $45 for HIGH at panel
 depth. Pass `usage-benchmark-row.py --tier` with `low`, `medium`, `high-single`
 or `high-panel`, respectively. Explain costs above 1.5 times the reference in
 the row. For multiple or partial packages, omit the tier and say so. Fix blockers
@@ -399,7 +399,7 @@ at any cost; the figures stop nothing.
 
 The basis is the whole session's coordinator and subagents, using the script's
 transcript-priced lower bound. This covers Claude only, excluding Codex; do not substitute exit-only harness totals.
-The HIGH figures remain provisional; revisit them after four more HIGH rows.
+One HIGH figure until depths separate; revisit after four more HIGH rows.
 
 <!--default:review-on-a-stable-head-->
 Review a stable commit and push nothing on top until all reports return.
