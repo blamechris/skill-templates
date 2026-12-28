@@ -12,6 +12,20 @@
 # registry.json untouched rather than truncating it.
 set -euo pipefail
 
+usage() {
+  echo 'Usage: build-index.sh [-h|--help]'
+  echo 'Run without arguments to regenerate registry.json. Use -h or --help to show this help.'
+}
+
+if [ "$#" -eq 1 ] && { [ "$1" = -h ] || [ "$1" = --help ]; }; then
+  usage
+  exit 0
+elif [ "$#" -gt 0 ]; then
+  echo 'ERROR: unexpected arguments' >&2
+  usage >&2
+  exit 2
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
 
