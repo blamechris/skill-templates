@@ -1,5 +1,5 @@
 ---
-paths: ["deploy.sh", "sync.sh"]
+paths: ["**/*.sh"]
 ---
 
 - macOS ships bash 3.2. Do not use associative arrays (`declare -A`). Use parallel indexed arrays instead.
