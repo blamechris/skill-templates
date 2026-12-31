@@ -245,10 +245,9 @@ host, or name its limit and precise restart needed. A launcher or seed is not
 execution. Never invent a command or schedule.
 
 Pause, exhausted configured budget/retries or dependency may stop affected work.
-Preserve
-acceptance, authority and consumed limits across restarts; route heavy output
-to workers when useful. A lower compaction window is a host experiment, not a
-stopping rule; measure compaction, handoff and reconstruction cost before
+Preserve acceptance, authority and consumed limits across restarts; route heavy
+output to workers when useful. A lower compaction window is a host experiment,
+not a stopping rule; measure compaction, handoff and reconstruction cost before
 claiming savings.
 
 At end or continuation, capture immutable cumulative `usage-checkpoint.py`
@@ -410,7 +409,8 @@ High-risk changes get one read-only Codex pass on the first stable head before
 other reviewers, and at most one post-fix delta pass. High risk means security
 and secrets, above all anything publicly reachable that could expose user data
 or the owner's development machines; permissions and sessions; data loss and
-persistence; user-data correctness; releases; and large changes. Count these separately from review rounds. Invoke
+persistence; user-data correctness; releases; and large or cross-cutting
+changes. Count these separately from review rounds. Invoke
 `codex exec -s read-only -m <available-model> --skip-git-repo-check` and relay the
 findings. Name an available model; a default can be rejected by the login. Keep the
 git-check flag.
