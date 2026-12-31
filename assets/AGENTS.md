@@ -245,7 +245,7 @@ host, or name its limit and precise restart needed. A launcher or seed is not
 execution. Never invent a command or schedule.
 
 Pause, exhausted configured budget/retries or dependency may stop affected work.
-Advance independent authorized slices before a wait-only handoff. Preserve
+Preserve
 acceptance, authority and consumed limits across restarts; route heavy output
 to workers when useful. A lower compaction window is a host experiment, not a
 stopping rule; measure compaction, handoff and reconstruction cost before
@@ -379,14 +379,13 @@ Scale review with blast radius:
 
 The sole HIGH exception is security or permissions code covered by executable
 tests: one fresh reviewer per round plus Codex, with a panel if Codex cannot run.
-Every other HIGH change, doctrine included, keeps the panel. Use fresh reviewers
-each round, never a previous round's reviewer resumed. Ultracode runs only for
+Every other HIGH change, doctrine included, keeps the panel. Ultracode runs only for
 repo marathons unless invoked per task; planning, chat and fleet default to off.
 
 `usage-benchmark-row.py` emits `· subagents: <eff>M/<count>` for weighted units and
 count, `· work: <n>pr/<n>iss` for merged PRs and closed issues, and
 `· cost: $<lower>–<upper>` for priced range against a passed tier's reference.
-Keep the emitted values, never hand-type them. `work: n/a` means GitHub could
+`work: n/a` means GitHub could
 not be queried; it is not zero and must not be replaced with `0`.
 
 <!--default:reference-figures-->
@@ -404,12 +403,14 @@ The HIGH figures remain provisional; revisit them after four more HIGH rows.
 <!--default:review-on-a-stable-head-->
 Review a stable commit and push nothing on top until all reports return.
 Fold independent reviewers, Codex and Copilot into one corrective push. Use at most two full rounds and one delta round since the last reviewed head. Justify any additional round in the PR before starting;
-no permission is needed. Fix blockers despite the cap and use fresh reviewers.
+no permission is needed. Fix blockers despite the cap.
 
 <!--default:codex-pass-->
-HIGH changes to security, permissions or persistence get one read-only Codex
-pass on the first stable head before other reviewers, and at most one post-fix
-delta pass. Count these separately from review rounds. Invoke
+High-risk changes get one read-only Codex pass on the first stable head before
+other reviewers, and at most one post-fix delta pass. High risk means security
+and secrets, above all anything publicly reachable that could expose user data
+or the owner's development machines; permissions and sessions; data loss and
+persistence; user-data correctness; releases; and large changes. Count these separately from review rounds. Invoke
 `codex exec -s read-only -m <available-model> --skip-git-repo-check` and relay the
 findings. Name an available model; a default can be rejected by the login. Keep the
 git-check flag.
@@ -424,8 +425,7 @@ low-impact nonblockers when safety and acceptance remain satisfied without
 manufacturing another CI cycle.
 
 Verify a fallback's safety, correctness, runtime/cost and essential capability;
-record evidence, file the problem and continue without an owner pause. Otherwise block the affected item
-and advance independent authorized work.
+record evidence, file the problem and continue without an owner pause. Otherwise block the affected item.
 
 Optional or unrelated defects join a PR only if in scope and at most 15 minutes;
 otherwise file a scoped issue through `/create-issue` where installed. Prioritize
