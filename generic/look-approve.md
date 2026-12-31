@@ -431,8 +431,8 @@ real save is back before you say you are done.
 
 Report: the card's absolute path, the verdict, the issue you recorded it on, and
 anything in the honesty callout. End the message with the mechanical `**Status:**`
-line — the four fixed slots defined in the global `~/.claude/CLAUDE.md`
-("End-of-message summary"); follow it from there rather than restating it.
+line — the four fixed slots defined in the fleet root `~/.fleet/AGENTS.md`
+(registry `assets/AGENTS.md`, `status-block`); follow it from there rather than restating it.
 
 ## Failure modes, and what they actually mean
 

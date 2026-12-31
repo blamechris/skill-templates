@@ -380,7 +380,7 @@ Profile first: nothing is installed until the step 2 check passes.
    ```
 8. **Priorities.** Print a suggested `~/Projects/PRIORITIES.md` line for the owner to paste. Never write it.
 9. **Hand off.** Run `/session-lifecycle end` **from `~/Projects/$NAME`**, so the seed's scope resolves to the new repo and not to `fleet`. Use `--picks-up-at "#<SPEC issue> — land docs/design/SPEC.md"`. Genesis itself writes no seed file.
-10. **Report.** Give the PR, the epic, the open `human-setup` issues and the verify result. End the message with the mechanical `**Status:**` block — the four fixed slots defined in the global `~/.claude/CLAUDE.md` ("End-of-message summary"); follow it from there rather than restating it.
+10. **Report.** Give the PR, the epic, the open `human-setup` issues and the verify result. End the message with the mechanical `**Status:**` block — the four fixed slots defined in the fleet root `~/.fleet/AGENTS.md` (registry `assets/AGENTS.md`, `status-block`); follow it from there rather than restating it.
 
 ### Mode: `--audit`
 

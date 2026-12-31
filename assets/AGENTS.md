@@ -168,8 +168,8 @@ public by construction.
 
 <!--default:skills-from-registry-->
 Skills install on demand from the `blamechris/skill-templates` pull registry.
-If requested `/X` is missing from `.claude/commands/`, first run `skill add X`
-to resolve, customize, write and lock it, then invoke `/X`. Use `skill outdated` and `skill update`; never hand-copy or push-deploy skills.
+If requested `/X` is missing from `.claude/commands/`, first run `/skill add X`
+to resolve, customize, write and lock it, then invoke `/X`. Use `/skill outdated` and `/skill update`; never hand-copy or push-deploy skills.
 
 <!--default:project-genesis-->
 New repositories start with `/project-genesis` from the registry's

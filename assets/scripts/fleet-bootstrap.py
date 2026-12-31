@@ -6,6 +6,7 @@ machine-only defaults and re-supplying private blocks with --local-rules (or an
 explicit --discard-local). --restore BACKUP restores the listed bytes and modes.
 Claude activation additionally requires a recorded live
 import check (--claude-import-verified). Backups are private and never committed.
+Gemini receives the combined root with machine-local blocks removed.
 """
 import argparse
 import datetime
@@ -100,7 +101,19 @@ def raw_rules(text, check):
     return blocks
 
 
-def restore_backup(args, home, codex_home):
+def without_machine_local(text, check):
+    """Remove private blocks while retaining every other line verbatim."""
+    lines, private = [], False
+    for line in text.splitlines(keepends=True):
+        token = check.TOKEN.match(line.rstrip('\r\n'))
+        if token:
+            private = token.group(2) == check.MACHINE_LOCAL_ID
+        if not private:
+            lines.append(line)
+    return ''.join(lines)
+
+
+def restore_backup(args, home, codex_home, check):
     """Preflight the complete manifest before restoring any byte or mode."""
     backup = args.restore.expanduser()
     if backup.is_symlink():
@@ -127,6 +140,10 @@ def restore_backup(args, home, codex_home):
         source = backup / f'{index}-{path.name}'
         reject_symlinks(source)
         content = source.read_bytes()
+        if path == home / '.gemini/GEMINI.md':
+            text = content.decode('utf-8', errors='surrogateescape')
+            if without_machine_local(text, check) != text:
+                fail(f'{source} contains machine-local; cannot restore to {path}')
         mode = stat.S_IMODE(source.stat().st_mode)
         planned.append((path, content, mode))
     for path, content, mode in planned:
@@ -156,15 +173,15 @@ def main():
     codex_home = home / '.codex'
     if args.home == Path.home() and os.environ.get('CODEX_HOME'):
         codex_home = Path(os.environ['CODEX_HOME']).expanduser().absolute()
-    if args.restore:
-        if args.local_rules or args.claude_extra or args.replace_existing or args.discard_local or args.claude_import_verified:
-            fail('--restore cannot be combined with install or reconciliation options')
-        return restore_backup(args, home, codex_home)
     registry = args.registry.expanduser().resolve()
-    root = (registry / 'assets/AGENTS.md').read_text(encoding='utf-8')
     spec = importlib.util.spec_from_file_location('fleet_check', registry / 'assets/scripts/fleet-check.py')
     check = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check)
+    if args.restore:
+        if args.local_rules or args.claude_extra or args.replace_existing or args.discard_local or args.claude_import_verified:
+            fail('--restore cannot be combined with install or reconciliation options')
+        return restore_backup(args, home, codex_home, check)
+    root = (registry / 'assets/AGENTS.md').read_text(encoding='utf-8')
     rules, duplicates, _ = check.parse(root, 'registry')
     if duplicates or {i for i, (c, _) in rules.items() if c == 'floor'} != set(check.FLOOR_IDS):
         fail('registry root must declare exactly five unique floor rules')
@@ -205,7 +222,7 @@ def main():
     planned = {
         home / '.fleet/AGENTS.md': root,
         codex_home / 'AGENTS.md': root,
-        home / '.gemini/GEMINI.md': root,
+        home / '.gemini/GEMINI.md': without_machine_local(root, check),
         config: config_text(before),
     }
     source_modes = {path: stat.S_IMODE((registry / 'assets/AGENTS.md').stat().st_mode)
@@ -238,6 +255,7 @@ def main():
             incumbent = raw_rules(old, check)
             missing = [name for name, body in incumbent.items()
                        if (name == 'machine-local' or name not in public_ids)
+                       and not (path == home / '.gemini/GEMINI.md' and name == check.MACHINE_LOCAL_ID)
                        and supplied.get(name) != body]
             if missing:
                 fail(f'{path} has machine-only blocks not identically re-supplied by --local-rules: {", ".join(missing)}; supply them or explicitly pass --discard-local')
