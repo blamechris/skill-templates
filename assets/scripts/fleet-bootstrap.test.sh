@@ -94,8 +94,8 @@ cmp -s "$home/.fleet/AGENTS.md" "$home/.codex/AGENTS.md" &&
   ok 'Claude stays untouched without the live import proof flag' ||
   bad 'Claude stays untouched without the live import proof flag' "$out"
 
-# Explicit proof activates Claude. Private additions are retained in the root
-# and the Claude-only adapter respectively, without changing the source assets.
+# Explicit proof activates Claude. Private additions stay in Fleet and Codex;
+# Gemini receives the root minus machine-local, without changing source assets.
 new_case activate
 home="$TMP/activate/home"
 printf 'Machine-only rule: keep private notes local.\n' > "$TMP/activate/local.md"
@@ -107,12 +107,14 @@ run activate --local-rules "$TMP/activate/local.md" \
   grep -q 'Claude-only machine line.' "$home/.claude/CLAUDE.md" &&
   ok 'explicit live-proof flag activates the Claude import' ||
   bad 'explicit live-proof flag activates the Claude import' "rc=$rc $out"
+cp "$REGISTRY/assets/AGENTS.md" "$TMP/gemini-root.md"
+printf '\n' >> "$TMP/gemini-root.md"
 grep -q '<!--default:machine-local-->' "$home/.fleet/AGENTS.md" &&
   grep -q 'Machine-only rule: keep private notes local.' "$home/.fleet/AGENTS.md" &&
   cmp -s "$home/.fleet/AGENTS.md" "$home/.codex/AGENTS.md" &&
-  cmp -s "$home/.fleet/AGENTS.md" "$home/.gemini/GEMINI.md" &&
-  ok 'reviewed local additions remain in every root copy' ||
-  bad 'reviewed local additions remain in every root copy' 'root copies or additions differ'
+  cmp -s "$TMP/gemini-root.md" "$home/.gemini/GEMINI.md" &&
+  ok 'private additions reach Fleet and Codex while Gemini equals the root minus machine-local' ||
+  bad 'private additions reach Fleet and Codex while Gemini equals the root minus machine-local' 'root copies or additions differ'
 
 # Reapplying identical inputs needs no replacement flag and creates no backups.
 run activate --local-rules "$TMP/activate/local.md" \
@@ -138,21 +140,26 @@ run activate --replace-existing --local-rules "$TMP/activate/changed.md" --apply
   ok 'same private ID with modified body refuses before writes' ||
   bad 'same private ID with modified body refuses before writes' "rc=$rc $out"
 
-# Tagged additions work when the whole block is re-supplied, and each root copy
-# is inspected: a later provider's private block cannot be lost unnoticed.
+# Tagged additions work when the whole block is re-supplied. Gemini omits only
+# machine-local and still protects all other incumbent machine-only blocks.
 new_case local_blocks
 home="$TMP/local_blocks/home"
 cat > "$TMP/local_blocks/local.md" <<'RULES'
-<!--default:machine-local-->
+<!-- default:machine-local -->
 # Private heading
 Keep private notes local.
 <!--default:my-machine-rule-->
-Keep the machine setting.
+Keep setting.
 RULES
+cp "$TMP/gemini-root.md" "$TMP/local_blocks/gemini.md"
+printf '<!--default:my-machine-rule-->\nKeep setting.\n' >> "$TMP/local_blocks/gemini.md"
 run local_blocks --local-rules "$TMP/local_blocks/local.md" --apply
 [ "$rc" -eq 0 ] &&
-  ok 'local-rules accepts complete tagged private blocks' ||
-  bad 'local-rules accepts complete tagged private blocks' "rc=$rc $out"
+  grep -q 'Keep private notes local.' "$home/.fleet/AGENTS.md" &&
+  cmp -s "$home/.fleet/AGENTS.md" "$home/.codex/AGENTS.md" &&
+  cmp -s "$TMP/local_blocks/gemini.md" "$home/.gemini/GEMINI.md" &&
+  ok 'tagged private block stops at the next rule token in the Gemini copy' ||
+  bad 'tagged private block stops at the next rule token in the Gemini copy' "rc=$rc $out"
 printf '\n<!--default:gemini-only-local-->\nKeep a provider note.\n' >> "$home/.gemini/GEMINI.md"
 run local_blocks --replace-existing --local-rules "$TMP/local_blocks/local.md" --apply
 [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q 'gemini-only-local' &&
@@ -160,15 +167,38 @@ run local_blocks --replace-existing --local-rules "$TMP/local_blocks/local.md" -
   ok 'all root copies are checked for unsupplied machine-only blocks' ||
   bad 'all root copies are checked for unsupplied machine-only blocks' "rc=$rc $out"
 printf '\n<!--default:gemini-only-local-->\nKeep a provider note.\n' >> "$TMP/local_blocks/local.md"
+printf '\n<!--default:gemini-only-local-->\nKeep a provider note.\n' >> "$TMP/local_blocks/gemini.md"
 run local_blocks --replace-existing --local-rules "$TMP/local_blocks/local.md" --apply
-[ "$rc" -eq 0 ] && cmp -s "$home/.fleet/AGENTS.md" "$home/.gemini/GEMINI.md" &&
+[ "$rc" -eq 0 ] && cmp -s "$TMP/local_blocks/gemini.md" "$home/.gemini/GEMINI.md" &&
+  cmp -s "$home/.fleet/AGENTS.md" "$home/.codex/AGENTS.md" &&
   grep -q 'Keep a provider note.' "$home/.fleet/AGENTS.md" &&
-  ok 'identically re-supplied private blocks survive reconciliation' ||
-  bad 'identically re-supplied private blocks survive reconciliation' "rc=$rc $out"
+  ok 're-supplied non-private provider rules reach Gemini without machine-local' ||
+  bad 're-supplied non-private provider rules reach Gemini without machine-local' "rc=$rc $out"
 run local_blocks --replace-existing --discard-local --apply
 [ "$rc" -eq 0 ] && cmp -s "$home/.fleet/AGENTS.md" "$REGISTRY/assets/AGENTS.md" &&
   ok 'discard-local explicitly permits removing private blocks' ||
   bad 'discard-local explicitly permits removing private blocks' "rc=$rc $out"
+
+# An older Gemini copy may contain machine-local. Removing it requires the
+# replacement flag and a backup, but does not require re-supplying that block.
+new_case gemini_private
+home="$TMP/gemini_private/home"
+mkdir -p "$home/.gemini"
+cp "$REGISTRY/assets/AGENTS.md" "$home/.gemini/GEMINI.md"
+printf '\n<!--default:machine-local-->\nOld private fixture.\n' >> "$home/.gemini/GEMINI.md"
+cp "$home/.gemini/GEMINI.md" "$TMP/gemini_private/incumbent.md"
+run gemini_private --apply
+[ "$rc" -eq 2 ] && no_install gemini_private &&
+  cmp -s "$TMP/gemini_private/incumbent.md" "$home/.gemini/GEMINI.md" &&
+  ok 'removing an incumbent Gemini private block still requires replace-existing' ||
+  bad 'removing an incumbent Gemini private block still requires replace-existing' "rc=$rc $out"
+run gemini_private --replace-existing --apply
+backup_paths=$(find "$home/.fleet/backups" -name paths.txt -print)
+backup=$(dirname "$backup_paths")
+[ "$rc" -eq 0 ] && cmp -s "$REGISTRY/assets/AGENTS.md" "$home/.gemini/GEMINI.md" &&
+  cmp -s "$TMP/gemini_private/incumbent.md" "$backup/0-GEMINI.md" &&
+  ok 'incumbent Gemini machine-local is backed up and removed without re-supply' ||
+  bad 'incumbent Gemini machine-local is backed up and removed without re-supply' "rc=$rc $out"
 
 new_case local_heading
 run local_heading --local-rules "$TMP/local_blocks/local.md" --apply

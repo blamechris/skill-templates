@@ -6,6 +6,7 @@ machine-only defaults and re-supplying private blocks with --local-rules (or an
 explicit --discard-local). --restore BACKUP restores the listed bytes and modes.
 Claude activation additionally requires a recorded live
 import check (--claude-import-verified). Backups are private and never committed.
+Gemini receives the combined root with machine-local blocks removed.
 """
 import argparse
 import datetime
@@ -98,6 +99,18 @@ def raw_rules(text, check):
     if current is not None:
         blocks[current] = (rule_class, ''.join(body).strip('\r\n'))
     return blocks
+
+
+def without_machine_local(text, check):
+    """Remove private blocks while retaining every other line verbatim."""
+    lines, private = [], False
+    for line in text.splitlines(keepends=True):
+        token = check.TOKEN.match(line.rstrip('\r\n'))
+        if token:
+            private = token.group(2) == check.MACHINE_LOCAL_ID
+        if not private:
+            lines.append(line)
+    return ''.join(lines)
 
 
 def restore_backup(args, home, codex_home):
@@ -205,7 +218,7 @@ def main():
     planned = {
         home / '.fleet/AGENTS.md': root,
         codex_home / 'AGENTS.md': root,
-        home / '.gemini/GEMINI.md': root,
+        home / '.gemini/GEMINI.md': without_machine_local(root, check),
         config: config_text(before),
     }
     source_modes = {path: stat.S_IMODE((registry / 'assets/AGENTS.md').stat().st_mode)
@@ -238,6 +251,7 @@ def main():
             incumbent = raw_rules(old, check)
             missing = [name for name, body in incumbent.items()
                        if (name == 'machine-local' or name not in public_ids)
+                       and not (path == home / '.gemini/GEMINI.md' and name == check.MACHINE_LOCAL_ID)
                        and supplied.get(name) != body]
             if missing:
                 fail(f'{path} has machine-only blocks not identically re-supplied by --local-rules: {", ".join(missing)}; supply them or explicitly pass --discard-local')
