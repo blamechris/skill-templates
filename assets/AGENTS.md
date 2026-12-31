@@ -397,7 +397,6 @@ at any cost; the figures stop nothing.
 
 The basis is the whole session's coordinator and subagents, using the script's
 transcript-priced lower bound. This covers Claude only, excluding Codex; do not substitute exit-only harness totals.
-The HIGH figures remain provisional; revisit them after four more HIGH rows.
 
 <!--default:review-on-a-stable-head-->
 Review a stable commit and push nothing on top until all reports return.
@@ -412,11 +411,13 @@ or the owner's development machines; permissions and sessions; data loss and
 persistence; user-data correctness; releases; and large or cross-cutting
 changes. Count these separately from review rounds. Invoke
 `codex exec -s read-only -m <available-model> --skip-git-repo-check` and relay the
-findings. Name an available model; a default can be rejected by the login. Keep the
-git-check flag.
+findings.
 If Codex cannot run, report it: full panel for HIGH, one extra fresh reviewer
 otherwise. Revisit after four more such packages on the whole result, not
 merely the finding count.
+
+A change to what users see or do in an app needs an Indi or Codex review before
+merge; if neither can run, use this fallback too.
 
 <!--default:follow-on-protocol-->
 Fix, remove or verify containment of correctness, security, data-integrity
