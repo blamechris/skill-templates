@@ -134,4 +134,6 @@ When authoring or customizing a skill whose output is shown to the user, include
 
 The `repo-memory` MCP is available. Prefer `get_file_summary` over `Read` when exploring code you won't edit — it returns cached summaries and saves tokens. Also available: `get_project_map`, `get_related_files`, `search_by_purpose`. Use `Read` when you need exact lines or plan to edit. When launching subagents, tell them repo-memory tools are available.
 
-Before consulting the historical managed-repo skill mapping, read `docs/records/managed-repos-snapshot.md`.
+## Managed Repos
+
+Each repo's `.claude/commands/` and `.claude/skills.lock` decide which skills it installs. Before consulting the historical managed-repo skill mapping, read `docs/records/managed-repos-snapshot.md`.
