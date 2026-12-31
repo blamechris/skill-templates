@@ -414,8 +414,9 @@ changes. Count these separately from review rounds. Invoke
 `codex exec -s read-only -m <available-model> --skip-git-repo-check` and relay the
 findings. Name an available model; a default can be rejected by the login. Keep the
 git-check flag.
-If Codex cannot run, report it and use full panel depth. Revisit after four more
-such packages on the whole result, not merely the finding count.
+If Codex cannot run, report it: full panel for HIGH, one extra fresh reviewer
+otherwise. Revisit after four more such packages on the whole result, not
+merely the finding count.
 
 <!--default:follow-on-protocol-->
 Fix, remove or verify containment of correctness, security, data-integrity
