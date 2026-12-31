@@ -1262,11 +1262,11 @@ for c in "U:$REFU:$SHOWN_U::0:ok:under the factor and fully priced" \
   fi
 done
 
-# ---- the doctrine sync. The `reference-figures` rule in assets/AGENTS.md states the
+# ---- the doctrine sync. The `reference-figures` section in docs/doctrine/procedures.md states the
 # three dollar amounts and the factor in prose; the script's table is where they live. Prose
 # that drifts from the table is a rule nobody can check a row against, so the rule's own
-# complete token-delimited block is held to `--figures` here.
-DOC="$HERE/../AGENTS.md"
+# complete heading-delimited block is held to `--figures` here.
+DOC="$HERE/../../docs/doctrine/procedures.md"
 # doctrine_problems <file> <figures-text> — one line per disagreement, nothing when they agree
 doctrine_problems() {
   "$PY" - "$1" "$2" <<'PY'
@@ -1282,12 +1282,12 @@ try:
     lines = open(doc, encoding="utf-8").read().splitlines()
 except OSError as e:
     print("cannot read %s: %s" % (doc, e)); sys.exit(0)
-at = [i for i, l in enumerate(lines) if l.strip() == "<!--default:reference-figures-->"]
+at = [i for i, l in enumerate(lines) if l.strip() == "## reference-figures"]
 if len(at) != 1:
-    print("token: <!--default:reference-figures--> appears %d times, want exactly 1" % len(at)); sys.exit(0)
+    print("heading: ## reference-figures appears %d times, want exactly 1" % len(at)); sys.exit(0)
 block = []
 for l in lines[at[0] + 1:]:
-    if re.fullmatch(r"\s*<!--(?:floor|default):[^>]+-->\s*", l):
+    if re.fullmatch(r"\s*##\s+.*", l):
         break
     block.append(l.strip())
 para = re.sub(r"\s+", " ", " ".join(block))
@@ -1341,18 +1341,18 @@ mutate_doc() {
 import re, sys
 from decimal import Decimal
 src, dst, what, tier = sys.argv[1:5]
-tok = "<!--default:reference-figures-->"
+tok = "## reference-figures"
 head, sep, rest = open(src, encoding="utf-8").read().partition(tok)
 if not sep:
     sys.exit(2)
-# Restrict every mutation to this token-delimited rule, including later paragraphs.
-following = re.search(r"(?m)^\s*<!--(?:floor|default):[^>]+-->\s*$", rest)
+# Restrict every mutation to this heading-delimited section, including later paragraphs.
+following = re.search(r"(?m)^## .+$", rest)
 block, after = (rest, "") if following is None else (rest[:following.start()], rest[following.start():])
 N = r"(\d+(?:\.\d+)?)"
 def bump(m):
     return m.group(1) + format(Decimal(m.group(2)) + 1, "f") + m.group(3)
 if what == "token":
-    out = head + "<!--default:reference-figure-->" + rest
+    out = head + "## reference-figure" + rest
 elif what in ("tier", "flag", "swap"):
     first = block
     if what == "tier":
@@ -1548,7 +1548,7 @@ for what in token low single panel factor anchor tier flag swap; do
       || bad "the fixture DISTINGUISHES the two implementations (rule block broken: $what)" "the sync check passed a broken rule, or did not name it: '$(flat "$got")'"
   else
     bad "the fixture DISTINGUISHES the two implementations (rule block broken: $what)" \
-        "could not build the mutant: the rule's token or anchor is not where this expects it in $DOC"
+        "could not build the mutant: the section's heading or anchor is not where this expects it in $DOC"
   fi
 done
 if MUT=$(mutant fig-table usage-benchmark-row.py 's/\("high-single": Decimal("\)[0-9.]*/\1999/'); then
