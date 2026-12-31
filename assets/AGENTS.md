@@ -416,9 +416,8 @@ If Codex cannot run, report it: full panel for HIGH, one extra fresh reviewer
 otherwise. Revisit after four more such packages on the whole result, not
 merely the finding count.
 
-A change to what users see or do in an app also needs a review by Codex or the
-fleet agent Indi before merge, on top of the other reviews; if neither can run,
-use the same fallback.
+A change to what app users see or do also needs a Codex or Indi (fleet agent)
+review before merge; if neither can run, use this fallback.
 
 <!--default:follow-on-protocol-->
 Fix, remove or verify containment of correctness, security, data-integrity
