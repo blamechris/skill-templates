@@ -183,12 +183,14 @@ run local_blocks --replace-existing --discard-local --apply
 # replacement flag and a backup, but does not require re-supplying that block.
 new_case gemini_private
 home="$TMP/gemini_private/home"
-mkdir -p "$home/.gemini"
+mkdir -p "$home/.gemini" "$home/.fleet"
+printf 'Incumbent root fixture.\n' > "$home/.fleet/AGENTS.md"
 cp "$REGISTRY/assets/AGENTS.md" "$home/.gemini/GEMINI.md"
 printf '\n<!--default:machine-local-->\nOld private fixture.\n' >> "$home/.gemini/GEMINI.md"
 cp "$home/.gemini/GEMINI.md" "$TMP/gemini_private/incumbent.md"
 run gemini_private --apply
-[ "$rc" -eq 2 ] && no_install gemini_private &&
+[ "$rc" -eq 2 ] && [ ! -e "$home/.codex/AGENTS.md" ] &&
+  [ "$(cat "$home/.fleet/AGENTS.md")" = 'Incumbent root fixture.' ] &&
   cmp -s "$TMP/gemini_private/incumbent.md" "$home/.gemini/GEMINI.md" &&
   ok 'removing an incumbent Gemini private block still requires replace-existing' ||
   bad 'removing an incumbent Gemini private block still requires replace-existing' "rc=$rc $out"
@@ -196,9 +198,38 @@ run gemini_private --replace-existing --apply
 backup_paths=$(find "$home/.fleet/backups" -name paths.txt -print)
 backup=$(dirname "$backup_paths")
 [ "$rc" -eq 0 ] && cmp -s "$REGISTRY/assets/AGENTS.md" "$home/.gemini/GEMINI.md" &&
-  cmp -s "$TMP/gemini_private/incumbent.md" "$backup/0-GEMINI.md" &&
+  cmp -s "$TMP/gemini_private/incumbent.md" "$backup/1-GEMINI.md" &&
   ok 'incumbent Gemini machine-local is backed up and removed without re-supply' ||
   bad 'incumbent Gemini machine-local is backed up and removed without re-supply' "rc=$rc $out"
+
+# Gemini is the second manifest member, so refusal must also leave the earlier
+# Fleet destination untouched. Check every installed/backup file's bytes and mode.
+cp -pR "$home" "$TMP/gemini_private/installed"
+for restore_mode in dry apply; do
+  if [ "$restore_mode" = apply ]; then
+    run gemini_private --restore "$backup" --apply
+  else
+    run gemini_private --restore "$backup"
+  fi
+  "$PY" - "$home" "$TMP/gemini_private/installed" <<'PY'
+from pathlib import Path
+import stat
+import sys
+
+def snapshot(root):
+    return {p.relative_to(root): (p.read_bytes() if p.is_file() else None,
+                                 stat.S_IMODE(p.stat().st_mode))
+            for p in root.rglob('*')}
+
+assert snapshot(Path(sys.argv[1])) == snapshot(Path(sys.argv[2]))
+PY
+  unchanged_rc=$?
+  [ "$rc" -eq 2 ] && [ "$unchanged_rc" -eq 0 ] &&
+    printf '%s' "$out" | grep -q 'REFUSE: .*1-GEMINI.md contains machine-local' &&
+    ! printf '%s' "$out" | grep -q 'Old private fixture.' &&
+    ok "restore $restore_mode refuses a Gemini private backup before changing any destination" ||
+    bad "restore $restore_mode refuses a Gemini private backup before changing any destination" "rc=$rc unchanged_rc=$unchanged_rc $out"
+done
 
 new_case local_heading
 run local_heading --local-rules "$TMP/local_blocks/local.md" --apply

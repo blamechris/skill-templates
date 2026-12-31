@@ -384,7 +384,7 @@ Write it, then run `shasum -a 256 -c SHA256SUMS` in `$OUT` as the last check. It
 
 ### 11. Report back
 
-Report the absolute path of the report folder (it moves as a folder), the `SHA256SUMS` hash, the scenario chips, every gap and unavailable pair, the cleanup blockers and the open items. End the message, and the final message of any subagent this skill spawns, with the mechanical `**Status:**` block from the global `~/.claude/CLAUDE.md` ("End-of-message summary"), with four slots in order, `none` when empty and the 🔄 slot enumerated.
+Report the absolute path of the report folder (it moves as a folder), the `SHA256SUMS` hash, the scenario chips, every gap and unavailable pair, the cleanup blockers and the open items. End the message, and the final message of any subagent this skill spawns, with the mechanical `**Status:**` block from the fleet root `~/.fleet/AGENTS.md` (registry `assets/AGENTS.md`, `status-block`), with four slots in order, `none` when empty and the 🔄 slot enumerated.
 
 ## Failure modes
 

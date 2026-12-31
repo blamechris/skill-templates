@@ -237,7 +237,7 @@ Then one line pointing at the note, and stop. **The report is the note; the mess
 
 If nothing needs the owner, say exactly that in one line. An empty decision list is a real and welcome result; a fabricated one to fill the section is not.
 
-End with the mechanical `**Status:**` line — the four fixed slots defined in the global `~/.claude/CLAUDE.md` ("End-of-message summary"); the pending decisions go in the `DECISION` slot.
+End with the mechanical `**Status:**` line — the four fixed slots defined in the fleet root `~/.fleet/AGENTS.md` (registry `assets/AGENTS.md`, `status-block`); the pending decisions go in the `DECISION` slot.
 
 ## Failure modes, and what they actually mean
 

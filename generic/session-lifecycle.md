@@ -99,7 +99,7 @@ Then state, in one short block: branch/HEAD, dirty files, open PRs (mine/others)
 
 ### During the session
 
-- **Every user-facing message ends with the mechanical `**Status:**` block** — a `**Status:**` lead on its own line, then four fixed slots as one bullet each (done · in flight · blocked · DECISION), `none` when empty. This is the global reporting rule in `~/.claude/CLAUDE.md` ("End-of-message summary"); follow it from there — do not restate or fork it here, and in particular do not emit the retired one-line `·`-separated form. Subagents' final messages carry their own `**Status:**` block.
+- **Every user-facing message ends with the mechanical `**Status:**` block** — a `**Status:**` lead on its own line, then four fixed slots as one bullet each (done · in flight · blocked · DECISION), `none` when empty. This is the fleet reporting rule in `~/.fleet/AGENTS.md` (registry `assets/AGENTS.md`, `status-block`); follow it from there — do not restate or fork it here, and in particular do not emit the retired one-line `·`-separated form. Subagents' final messages carry their own `**Status:**` block.
 - **Session boundaries** — follow the global mode distinction: normal development ends after delivering the selected work package through merge and ledger update; prime mode checkpoints and continues its authorized mission through supported auto-compaction. A wave boundary or second compaction alone does not end a prime run.
 - **Assert the branch before you write.** `git` state is global to the working copy and several sessions share it, so re-check `git branch --show-current` against `SESSION_BRANCH` (claimed at start, step 2) **immediately before your first edit** and **again immediately before staging**. A checkout from earlier in the session proves nothing — another session can move HEAD in between, and your edits then land on its branch. Re-check, never remember; if HEAD has moved, stop and re-establish the branch before writing anything.
 - **Stage explicit paths.** `git status --short`, then `git add` the files you changed, **by name**. Never `git add -A`, `git add .`, `git add -u`, `git add <dir>/`, or `git commit -a` — a foreign file in a shared tree is the normal case, so a bulk add commits someone else's work into your PR. `-u` is not the safe one: it restages every *tracked* file whose worktree copy differs, including files a clean/smudge filter rewrote without you touching them — that is how `git add -u` turned a tracked 21KB `.docx` into a git-lfs pointer and committed it as an edit.
@@ -256,7 +256,7 @@ Run in order; skip a step only by saying so with a reason. **Steps 1–3 are the
 
 ### Follow-on protocol (when a task completes and work remains)
 
-The canonical rules live in `~/.claude/CLAUDE.md` under **"Follow-on protocol"** — fold-in vs file-an-issue vs comment-and-skip. Follow them from there; this skill deliberately does not duplicate the text, so the global file stays the single source of truth. The one repo-local hook: filing a scoped follow-up goes through `/create-issue` where installed.
+The canonical rules live in `~/.fleet/AGENTS.md` (registry `assets/AGENTS.md`) under **"Follow-on protocol"** — fold-in vs file-an-issue vs comment-and-skip. Follow them from there; this skill deliberately does not duplicate the text, so the fleet root stays the single source of truth; `~/.claude/CLAUDE.md` is Claude's import adapter. The one repo-local hook: filing a scoped follow-up goes through `/create-issue` where installed.
 
 ## Component skills (the bundle)
 
