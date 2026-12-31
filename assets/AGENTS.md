@@ -320,8 +320,8 @@ Put choices in spawning calls and briefs; root prose does not select models.
 Fable is a per-turn, main-thread choice for genuinely HIGH blast radius or
 the hardest adjudication. HIGH includes doctrine, serialization/save compatibility,
 CI/infrastructure, security and cross-cutting refactors. Judge blast radius rather
-than uncertainty; an unclear tier is not HIGH. Never use Fable subagents,
-including finders, refuters, judges or sweeps.
+than uncertainty; an unclear tier is not HIGH. Never use Fable subagents
+(finders, refuters, judges, sweeps) unless Chris asks for one on that task.
 
 There is no weekly dollar ceiling, and reinstating one is the thing to argue
 against. The objective is to saturate the week. Quota resets Wednesday at 15:59
